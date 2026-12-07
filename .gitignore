@@ -1,0 +1,23 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Secrets & Local Runtime Config (NEVER commit real tokens or private match dumps)
+.env
+.env.*
+!.env.example
+config.local.json
+kook.local.json
+fixtures/private/
+data/
+logs/
+
+# Build & Dependencies
+node_modules/
+dist/
+target/
+__pycache__/
+*.pyc
+.venv/

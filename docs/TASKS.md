@@ -1,0 +1,35 @@
+# 任务认领看板（TASKS）
+
+> **协作规则**：开始任何任务前，务必先 `git pull --rebase origin main`，将你要做的任务状态改为 `IN_PROGRESS` 并写上你的名字与分支名，**先 commit + push 占坑再写代码**。完成后改为 `DONE` 并更新 [STATUS.md](./STATUS.md)。
+
+## 状态图例
+- `TODO`：未认领，前置依赖满足后可直接认领
+- `IN_PROGRESS`：开发中（**请勿重复开发**）
+- `DONE`：已完成并合并推送到 `main`
+- `BLOCKED`：受阻（需在备注写明原因）
+
+---
+
+## v1.0 核心开发任务表
+
+| Task ID | 任务名称 | 归属目录 | 前置依赖 | 状态 | 认领人 | 分支 / Commit | 核心验收标准 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **T00** | PRD 定稿（含 PDF）+ 多 Codex 协作规范搭建 | `docs/`, `AGENTS.md`, `README.md` | 无 | `DONE` | Sal / Antigravity | `main` | 完成 `PRD.md`、`PRD_BRIEF.md`、2 页 PDF、`AGENTS.md`、`TASKS.md`、`STATUS.md` |
+| **T01** | 工程脚手架 + 共享数据契约 & 配置 Schema | 根目录, `src/shared/` | T00 | `TODO` | - | - | 初始化 Tauri 2 + Rust + 前端（或商定技术栈）；定义 `MatchSnapshot`、`TimelineData`、`PlayerScore`、`VerdictCard`、`NightLedger`、`AppConfig`（含启动默认低金额 2/5/5/1 元）与 1 份完整 Mock JSON 样本 |
+| **T02** | 国服 LCU / SGP 纯只读首局探针与采集器 | `src/lcu/` | T01 | `TODO` | - | - | 仅只读连 `LeagueClientUx.exe`；大厅缓存 5 人 PUUID；监听 `EndOfGame` 过滤非五排/大乱斗/<5 分钟重开/AFK；拉取详情+时间轴（LCU→SGP 降级，重试 3 次）并落盘 JSON；通过 ACE 安全红线自检 |
+| **T03** | 五路对位评分引擎 + 100 分归一化 + 孤身脱节坐标判定 | `src/scoring/` | T01 | `TODO` | - | - | 实现上/野/中/AD/辅对位打分与均值 100 归一化；识别五杀/落后抢龙免死金牌；基于时间轴 `(x, y)` 坐标插值实现 25 分钟后“周围 0 队友”孤身脱节阵亡判定；覆盖正面团灭不误伤等边界单测 |
+| **T04** | 账单规则状态机 + 4 条铁律 + 3 连跪熔断 + 当晚总账单 | `src/billing/` | T01 | `TODO` | - | - | 严格实现 5 类局势定性、4 条死规则（两档固定金额、缺一侧归零、豁免缩奖池、30 秒超时归 0）、MVP 豁免权、每局最多 1 次表决优先级、3 连跪熔断及当晚总账单（最大赢家/头号慈善家）汇总 + 全边界单测 |
+| **T05** | KOOK 官方 Bot 卡片推送 + 剪贴板双保底 | `src/notifier/` | T01 | `TODO` | - | - | 封装 `POST https://www.kookapp.cn/api/v3/message/create`（`type: 10` CardMessage）；按局势切色条、支持 `游戏ID ↔ KOOK用户ID` `@` 提醒、收队紫色总账单卡；推送失败重试 3 次并自动降级写剪贴板 |
+| **T06** | 桌面端 UI（启动定额、配置页、30 秒悬浮条、收队按钮） | `src/ui/` | T01, T03, T04, T05 | `TODO` | - | - | 启动时展示「今晚金额设定」确认栏（默认 2/5/5/1 元可改）；KOOK Token/频道/队友映射配置页；赛后桌面角落 30 秒迷你仲裁悬浮条（非游戏内 Overlay）；一键生成并推送当晚总账单 |
+| **T07** | 首局真实国服五排联调 + 前 10 场权重校准工具 | `scripts/calibrate/`, `fixtures/` | T02, T03 | `TODO` | - | - | 用真实国服五排 JSON 核对 `teamPosition`、`challenges` 与时间轴坐标精度；提供前 10 场各位置均分统计与五路权重系数微调工具 |
+
+---
+
+## 并行认领建议（给同时开工的同学）
+- **第 1 棒（1 人先做）**：认领 **T01**，把脚手架、共享类型和 Mock JSON 落下来推到 `main`（预计很快完成）。
+- **第 2 棒（最多 4 人同时并行，互不冲突）**：
+  - 同学 A → **T02**（`src/lcu/` 国服只读采集器）
+  - 同学 B → **T03**（`src/scoring/` 评分 + 坐标脱节判定）
+  - 同学 C → **T04**（`src/billing/` 账单规则 + 当晚总账单）
+  - 同学 D → **T05**（`src/notifier/` KOOK CardMessage + 剪贴板）
+- **第 3 棒（合龙联调）**：**T06** 桌面端 UI 串起全流程 + **T07** 国服真机首局验证与权重校准。
