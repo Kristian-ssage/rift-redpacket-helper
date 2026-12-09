@@ -20,9 +20,10 @@
 | **T03** | 五路对位评分引擎 + 100 分归一化 + 孤身脱节坐标判定 | `src/scoring/` | T01 | `TODO` | - | - | 实现上/野/中/AD/辅对位打分与均值 100 归一化；识别五杀/落后抢龙免死金牌；基于时间轴 `(x, y)` 坐标插值实现 25 分钟后“周围 0 队友”孤身脱节阵亡判定；覆盖正面团灭不误伤等边界单测 |
 | **T04** | 账单规则状态机 + 4 条铁律 + 3 连跪熔断 + 当晚总账单 | `src/billing/` | T01 | `TODO` | - | - | 严格实现 5 类局势定性、4 条死规则（两档固定金额、缺一侧归零、豁免缩奖池、5 分钟超时归 0）、MVP 豁免权、每局最多 1 次表决优先级、3 连跪熔断及当晚总账单（最大赢家/头号慈善家）汇总 + 全边界单测 |
 | **T05** | KOOK 官方 Bot 卡片推送 + 剪贴板双保底 | `src/notifier/` | T01 | `DONE` | Sal / Codex | [c7086fc](https://github.com/yangrenjie728/rift-redpacket-helper/commit/c7086fce934e30cec8b55e269c34f5c51cecaa82) · 2026-12-09 17:37 | 封装 `POST https://www.kookapp.cn/api/v3/message/create`（`type: 10` CardMessage）；按局势切色条、支持 `游戏ID ↔ KOOK用户ID` `@` 提醒、收队紫色总账单卡；限流最多重试 3 次，发送失败或结果未知时剪贴板保底。产出：[`src/notifier/`](../src/notifier/) |
-| **T05B** | KOOK 频道按钮投票与桌面兜底接口 | `src/notifier/` | T05 | `DONE` | Sal / Codex | [86c3afb](https://github.com/yangrenjie728/rift-redpacket-helper/commit/86c3afbfaf6e07691c55cedc59226110797a8283) · 2026-12-09 17:55 | 频道投票卡、身份与去重、30 秒锁定、更新原卡，以及仅频道不可用时的房主代点。产出：[`voting.ts`](../src/notifier/voting.ts)。 |
+| **T05B** | KOOK 频道按钮投票与桌面兜底接口 | `src/notifier/` | T05 | `DONE` | Sal / Codex | [86c3afb](https://github.com/yangrenjie728/rift-redpacket-helper/commit/86c3afbfaf6e07691c55cedc59226110797a8283) · 2026-12-09 17:55 | 频道投票卡、身份与去重、5 分钟锁定、更新原卡，以及仅频道不可用时的房主代点。产出：[`voting.ts`](../src/notifier/voting.ts)。 |
+| **T05C** | KOOK 开盘公告卡与小号自助认领 | `src/notifier/` | T05B | `TODO` | - | - | 开黑启动时发「今晚开盘 & 账号认领卡」（展示四档金额 + 5 个游戏账号归属 + 认领按钮）；队友点对应游戏名按钮自动绑定 `puuid → KOOK user_id`（支持一人多号记忆）并原地更新原卡；保留房主桌面随时修改兜底 + 单测 |
 | **T06A** | 桌面端交互原型（模拟数据） | `src/ui/`, `src/main.tsx` | T01 | `DONE` | Sal / Codex | [509efdb](https://github.com/yangrenjie728/rift-redpacket-helper/commit/509efdbf1a44a9c9f967e09a7b033713c49b9e3c) · 2026-12-09 17:03 | 可点击体验启动定额、设置、模拟赛后仲裁、KOOK 最终卡和收队总账单。产出：[`src/ui/`](../src/ui/)。 |
-| **T06** | 桌面端 UI（启动定额、配置页、5 分钟悬浮条、收队按钮） | `src/ui/` | T06A, T02, T03, T04, T05B | `TODO` | - | - | 启动时展示「今晚金额设定」确认栏（默认 2/5/5/1 元可改）；KOOK Token/频道/队友映射配置页；赛后桌面角落 5 分钟迷你仲裁悬浮条（非游戏内 Overlay）；一键生成并推送当晚总账单 |
+| **T06** | 桌面端 UI（启动定额、开盘认领兜底、配置页、5 分钟悬浮条、收队按钮） | `src/ui/` | T06A, T02, T03, T04, T05B, T05C | `TODO` | - | - | 启动时展示「今晚金额设定 + 5 人账号绑定核对」并一键发 KOOK 开盘认领卡（支持随时下拉修改兜底）；KOOK Token/频道配置页；赛后桌面角落 5 分钟迷你仲裁悬浮条（非游戏内 Overlay）；一键生成并推送当晚总账单 |
 | **T07** | 首局真实国服五排联调 + 前 10 场权重校准工具 | `scripts/calibrate/`, `fixtures/` | T02, T03 | `TODO` | - | - | 用真实国服五排 JSON 核对 `teamPosition`、`challenges` 与时间轴坐标精度；提供前 10 场各位置均分统计与五路权重系数微调工具 |
 
 ---

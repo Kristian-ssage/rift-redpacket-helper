@@ -16,6 +16,14 @@
 
 ## 交接日志（按时间倒序，最新写在最上面）
 
+### [2026-12-09 18:06] Sal / Antigravity — 新增「KOOK 开盘公告 & 小号自助认领卡」规则与 `T05C` 任务
+- **完成内容**：
+  - 确定账号打通方案：底层按 `puuid → KOOK user_id` 持久化，支持**一人多号**（大号小号自动记忆、总账单合并）。
+  - 每次开黑启动确认金额后，机器人向 KOOK 发送交互式**【今晚开盘 & 小号认领卡】**：老号自动带出，换小号的队友直接在 KOOK 点对应游戏名按钮自助认领并原地更新原卡；房主桌面端保留随时修改兜底。
+  - 在 `docs/TASKS.md` 新增 `T05C`（KOOK 开盘公告卡与小号自助认领），同步更新 `T06` 依赖与验收标准、完整 PRD 及 2 页简略版 PDF。
+- **变更文件**：`docs/PRD.md`、`docs/PRD_BRIEF.md`、`docs/峡谷红包局结算助手_PRD简略版_v1.0.pdf`、`docs/TASKS.md`、`docs/STATUS.md`。
+- **建议下一棒接手**：`T02` / `T03` / `T04` / `T05C` 均可独立并行认领。
+
 ### [2026-12-09 18:00] Sal / Antigravity — 调整投票与仲裁窗口为 5 分钟
 - **完成内容**：将 KOOK 频道按钮投票与桌面端仲裁倒计时窗口统一从 `30 秒` 调整为 `5 分钟`（`VOTING_WINDOW_MS = 300_000`），桌面端倒计时显示同步改为 `MM:SS`（`05:00` 起）与进度条上限 `300`，并同步更新 PRD、简略版 PDF、任务看板和协作规范。
 - **变更文件**：`src/notifier/voting.ts`、`src/notifier/voting.test.ts`、`src/notifier/README.md`、`src/ui/App.tsx`、`src/ui/components/VerdictDesk.tsx`、`src/ui/components/StartupPanel.tsx`、`src/ui/mock/adapter.ts`、`docs/PRD.md`、`docs/PRD_BRIEF.md`、`docs/峡谷红包局结算助手_PRD简略版_v1.0.pdf`、`docs/TASKS.md`、`AGENTS.md`、`README.md`。
