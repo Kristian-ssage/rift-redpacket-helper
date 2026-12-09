@@ -5,16 +5,42 @@
 ---
 
 ## 当前全局状态总览
-- **当前阶段**：`T00` PRD/协作体系、`T01` 工程底座、`T05` KOOK 通知、`T05B` 频道 5 分钟投票、`T06A` 桌面原型均已完成并合入 `main`，且已完成 **KOOK 真实频道 4 类卡片实发联调**。下一步可并行认领 `T02`、`T03`、`T04`、`T05C`。
+- **当前阶段**：核心研发模块（`T00` / `T01` / `T02` / `T03` / `T04` / `T05` / `T05B` / `T05C` / `T06A` / `T06`）已全部完成并接入闭环，`T07` 校准与字段核对脚本已就绪，仅余首局真实国服五排真机落盘实测复核及 Tauri 原生 WebSocket/LCU 进程桥接。
 - **最新可用文档**：
   - 完整版 PRD：[docs/PRD.md](./PRD.md)
   - 群友确认版 PRD（Markdown）：[docs/PRD_BRIEF.md](./PRD_BRIEF.md)
   - 群友确认版 PRD（2 页 PDF）：[docs/峡谷红包局结算助手_PRD简略版_v1.0.pdf](./峡谷红包局结算助手_PRD简略版_v1.0.pdf)
-- **当前阻塞项**：真实赛后自动发卡需 `T06` 接入采集、评分、账单及桌面端网络、KOOK 实时投票事件和剪贴板。
+- **当前阻塞项**：首局真实国服五排 JSON 需在开黑真机上通过 `src/lcu/windows-probe.ts` 采集落盘后用 `npm run calibrate` 核对字段；KOOK 按钮实时回调 WebSocket 网关与 Tauri Rust 原生命令桥接需在安装 Rust 工具链的机器上完成最终桌面打包。
 
 ---
 
 ## 交接日志（按时间倒序，最新写在最上面）
+
+### [2026-12-09 18:55] 872216051bill / Antigravity — 完成 `T02` / `T03` / `T04` / `T05C` / `T06` 全模块实现与 `T07` 校准工具
+- **完成内容**：
+  - **`T03` 五路对位评分引擎（[`src/scoring/`](../src/scoring/)）**：实现上/野/中/AD/辅对位加权打分与均值严格 100 归一化（含离群值软限幅防塌缩）、五杀与经济落后抢大龙/远古龙免死金牌检测、25 分钟后基于时间轴相邻帧 `(x, y)` 线性插值的“周围 0 存活队友”孤身脱节阵亡判定（防正面团灭与开团误伤）。
+  - **`T04` 账单状态机与当晚总账单（[`src/billing/`](../src/billing/)）**：严格落地 5 类局势定性、4 条防扯皮死规则（固定两档、缺一侧归零、豁免直接缩奖池、5 分钟超时归 0）、高光免死金牌保护、败局 `<70` 突破口优先于孤身脱节铁律、3 连跪熔断自动切和平模式及赢 1 局恢复、当晚总账单（支持 `puuid → KOOK user_id` 一人多号归并、全员录入到账后评选并列最大赢家）。
+  - **`T05C` KOOK 开盘公告卡与小号自助认领（[`src/notifier/opening.ts`](../src/notifier/opening.ts)）**：实现四档金额 + 5 人归属开盘卡（4+1 自动分 `action-group`）、队友点按钮自助认领并保留历史大小号映射（一人多号记忆）+ 原地 `message/update` 原卡 + 房主桌面兜底改绑。
+  - **`T02` 国服 LCU / SGP 纯只读探针与采集器（[`src/lcu/`](../src/lcu/)）**：实现白名单纯 `GET` 只读采集器、大厅 5 人 PUUID 缓存、`EndOfGame` 过滤（非召唤师峡谷/大乱斗/<5 分钟重开/非五排/AFK 人工协商）、LCU→SGP 字段补齐降级、时间轴 3 次重试降级、Windows `LeagueClientUx.exe` 只读命令行/lockfile 探测（含 WeGame 权限拦截提示）以及 ACE 反作弊红线静态自检单测。
+  - **`T06` 桌面端 UI 正式模块接线（[`src/ui/`](../src/ui/)）**：通过 [`src/ui/runtime/session.ts`](../src/ui/runtime/session.ts) 接入真实 `T02/T03/T04/T05/T05C` 管道；启动页新增 5 人账号绑定核对与一键发 KOOK 开盘卡；裁判台支持导入 `MatchSnapshot` JSON 实算并追踪真实连败计数；跨页仲裁显示桌面角落 5 分钟迷你悬浮条（普通 DOM 浮层，非游戏内 Overlay）；收队页支持一键推送紫色总账单卡或自动剪贴板保底。
+  - **`T07` 校准与字段核对 CLI（[`scripts/calibrate/calibrate.ts`](../scripts/calibrate/calibrate.ts)）**：实现 `npm run calibrate`，检查 `teamPosition`、`challenges` 与时间轴坐标范围，并统计前 10 场五路均分与给出权重微调建议。
+- **变更文件**：
+  - `src/scoring/`（`weights.ts`、`timeline.ts`、`engine.ts`、`index.ts`、`scoring.test.ts`）
+  - `src/billing/`（`rules.ts`、`ledger.ts`、`index.ts`、`billing.test.ts`）
+  - `src/notifier/`（`opening.ts`、`opening.test.ts`、`index.ts`）
+  - `src/lcu/`（`filter.ts`、`normalize.ts`、`collector.ts`、`windows-probe.ts`、`index.ts`、`lcu.test.ts`）
+  - `src/ui/`（`runtime/session.ts`、`runtime/session.test.ts`、`App.tsx`、`components/*.tsx`、`styles.css`）
+  - `scripts/calibrate/`（`calibrate.ts`、`calibrate.test.ts`）、`fixtures/README.md`、`package.json`、`docs/TASKS.md`、`docs/STATUS.md`
+- **验证结果**：
+  - `npm test`：**59 / 59 全部通过**（含新增 26 项评分、账单、开盘认领、LCU/ACE 自检、校准与端到端联调测试）。
+  - `npm run build`：`tsc --noEmit && vite build` 零错误通过，浏览器产物未引入任何 Node 依赖。
+  - `npm run calibrate`：对默认样本完成字段核对与五路均分输出。
+- **注意点 / 待真机收尾**：
+  - 未修改 `src/shared/` 既有共享契约，完全向下兼容。
+  - 本机无 Rust/Cargo 工具链，未执行 `tauri build`；真实国服五排首局对局 JSON 落盘与 KOOK WebSocket 原生网关事件桥接（Tauri 侧）待真机开黑环境实测收尾。
+- **建议下一棒接手**：
+  - 在国服客户端大厅开启时，用 `src/lcu/windows-probe.ts` 采集首局真实五排 JSON 落盘至 `fixtures/private/` 并运行 `npm run calibrate` 完成 `T07` 实机复核；
+  - 在装有 Rust 工具链的环境中将 `windows-probe` 与 KOOK WebSocket 网关桥接到 `src-tauri/` 完成 Windows 桌面安装包打包。
 
 ### [2026-12-09 18:29] Sal / Antigravity — 完成 KOOK 真实频道 4 类卡片实发联调 & 阶段交接
 - **完成内容**：
