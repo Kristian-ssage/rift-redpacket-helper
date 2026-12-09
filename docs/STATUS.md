@@ -5,16 +5,33 @@
 ---
 
 ## 当前全局状态总览
-- **当前阶段**：核心研发模块（`T00` / `T01` / `T02` / `T03` / `T04` / `T05` / `T05B` / `T05C` / `T06A` / `T06`）已全部完成并接入闭环，`T07` 校准与字段核对脚本已就绪，仅余首局真实国服五排真机落盘实测复核及 Tauri 原生 WebSocket/LCU 进程桥接。
+- **当前阶段**：核心模块 `T00`～`T06`（含 `T05B`、`T05C`、`T06A`）及 `T07` 校准脚本均已完成，`npm test` 59/59 通过，`npm run build` 与 Windows 桌面端 `npm run tauri -- build --no-bundle -- --locked`（Release `.exe`）均已验证通过。剩余两项真机收尾：**`src-tauri/` 原生桥接**（KOOK HTTP/WebSocket 实时按钮回调 + LCU 只读监听）与 **`T07` 首局真实国服五排实测校准**。
 - **最新可用文档**：
   - 完整版 PRD：[docs/PRD.md](./PRD.md)
   - 群友确认版 PRD（Markdown）：[docs/PRD_BRIEF.md](./PRD_BRIEF.md)
   - 群友确认版 PRD（2 页 PDF）：[docs/峡谷红包局结算助手_PRD简略版_v1.0.pdf](./峡谷红包局结算助手_PRD简略版_v1.0.pdf)
-- **当前阻塞项**：首局真实国服五排 JSON 需在开黑真机上通过 `src/lcu/windows-probe.ts` 采集落盘后用 `npm run calibrate` 核对字段；KOOK 按钮实时回调 WebSocket 网关与 Tauri Rust 原生命令桥接需在安装 Rust 工具链的机器上完成最终桌面打包。
+- **当前阻塞项**：无代码阻塞。仅剩：（1）在 `src-tauri/` 补齐 Tauri 原生 HTTP、KOOK WebSocket 网关监听与本地 LCU 纯只读事件桥接，使打包出的 `.exe` 具备完整实时联网与自动采集能力；（2）国服五排真机打完首局落盘至 `fixtures/private/` 后运行 `npm run calibrate` 完成 `T07` 验收。
 
 ---
 
 ## 交接日志（按时间倒序，最新写在最上面）
+
+### [2026-12-09 19:30] 872216051bill / Antigravity — 完成 Windows Tauri Release 打包验证 & 阶段交接
+- **完成内容**：
+  - 在 Windows 本机完成 Rust `1.100.1`（`stable-x86_64-pc-windows-gnu`）+ WinLibs MinGW-w64 环境配置，并验证 Tauri 2 Windows Release 编译打包一次通过。
+  - 验证生成产物 `src-tauri/target/release/rift-redpacket-helper.exe`（20.35 MB）与同目录 `WebView2Loader.dll`（157 KB），`objdump -p` 核对无额外 MinGW 运行时 DLL 依赖（构建产物在 `.gitignore` 中未入库）。
+- **变更文件**：
+  - `docs/STATUS.md`（更新最新交接进度与下一棒清晰收尾清单）
+- **验证结果**：
+  - `npm test`：59/59 全部通过；
+  - `npm run build`：`tsc --noEmit && vite build` 通过；
+  - `npm run tauri -- build --no-bundle -- --locked`：Windows Release 编译打包成功，工作区保持干净。
+- **注意点 / 待下一棒收尾**：
+  - 当前 `src-tauri/tauri.conf.json` 的 `csp` 仅开放 `'self' ipc: http://ipc.localhost`，且 `src-tauri/src/main.rs` 尚为最小窗口启动壳；因此在 `.exe` 窗口内直接由浏览器 `fetch` 访问 KOOK 会受 CSP 限制。
+  - 需优先在 `src-tauri/` 侧补齐原生桥接命令与事件转发，再将 `src/ui/runtime/session.ts` 中的 `fetch` / 剪贴板 / 事件监听切到 Tauri IPC。
+- **建议下一棒接手（按优先级）**：
+  1. **`src-tauri/` 原生桥接（最高优先）**：实现 Tauri 原生 KOOK HTTP 代理、KOOK WebSocket 网关监听（将 `message_btn_click` 推送给前端驱动 `T05B` 投票与 `T05C` 开盘认领）、以及 100% 纯只读 LCU 监听桥接（严守 `AGENTS.md` ACE 红线，仅连 `LeagueClientUx.exe` 且仅 GET），并接入 `src/ui/` 后重新验证 `npm test` 与 `npm run tauri -- build --no-bundle -- --locked`。
+  2. **`T07` 首局真机国服五排校准**：开黑实机落盘脱敏 JSON 至 `fixtures/private/`，跑 `npm run calibrate` 核对 `teamPosition`、`challenges` 与时间轴坐标精度并收口 `T07`。
 
 ### [2026-12-09 18:55] 872216051bill / Antigravity — 完成 `T02` / `T03` / `T04` / `T05C` / `T06` 全模块实现与 `T07` 校准工具
 - **完成内容**：
