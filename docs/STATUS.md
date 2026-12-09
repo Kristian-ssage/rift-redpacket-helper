@@ -5,16 +5,38 @@
 ---
 
 ## 当前全局状态总览
-- **当前阶段**：核心模块 `T00`～`T06`（含 `T05B`、`T05C`、`T06A`）及 `T07` 校准脚本均已完成，`npm test` 59/59 通过，`npm run build` 与 Windows 桌面端 `npm run tauri -- build --no-bundle -- --locked`（Release `.exe`）均已验证通过。剩余两项真机收尾：**`src-tauri/` 原生桥接**（KOOK HTTP/WebSocket 实时按钮回调 + LCU 只读监听）与 **`T07` 首局真实国服五排实测校准**。
+- **当前阶段**：v1.0 全部研发任务（`T00`～`T06B`）已 100% 完成并合入 `main`，包含完整桌面端 `.exe` 原生 KOOK HTTP/WebSocket 实时按钮回调、100% 纯只读国服 LCU 监听与原生剪贴板保底；全仓仅剩 **`T07` 首局真实国服五排对局落盘后的实测字段核对与前 10 场权重校准**。
 - **最新可用文档**：
   - 完整版 PRD：[docs/PRD.md](./PRD.md)
   - 群友确认版 PRD（Markdown）：[docs/PRD_BRIEF.md](./PRD_BRIEF.md)
   - 群友确认版 PRD（2 页 PDF）：[docs/峡谷红包局结算助手_PRD简略版_v1.0.pdf](./峡谷红包局结算助手_PRD简略版_v1.0.pdf)
-- **当前阻塞项**：无代码阻塞。仅剩：（1）在 `src-tauri/` 补齐 Tauri 原生 HTTP、KOOK WebSocket 网关监听与本地 LCU 纯只读事件桥接，使打包出的 `.exe` 具备完整实时联网与自动采集能力；（2）国服五排真机打完首局落盘至 `fixtures/private/` 后运行 `npm run calibrate` 完成 `T07` 验收。
+- **当前阻塞项**：无代码阻塞。仅待真实五排开黑打完首局（落盘脱敏 JSON 至 `fixtures/private/`）后运行 `npm run calibrate` 完成 `T07` 实机字段核对与权重校准。
 
 ---
 
 ## 交接日志（按时间倒序，最新写在最上面）
+
+### [2026-12-09 19:40] 872216051bill / Antigravity — 完成 `T06B`：Tauri 原生桥接（KOOK HTTP/WebSocket、LCU 纯只读监听、原生剪贴板）与 Release 打包
+- **完成内容**：
+  - **KOOK 原生 HTTP & WebSocket 网关（[`src-tauri/src/kook.rs`](../src-tauri/src/kook.rs)）**：
+    - `kook_post_json` 严格白名单校验（仅放行官方 `message/create` 与 `message/update`），禁用重定向、不泄露 Bot Token，绕开 WebView CSP/CORS 限制（保持 `tauri.conf.json` 严格 CSP 不放宽）。
+    - `kook_ws_start` / `kook_ws_stop` 连接官方 WebSocket 网关（30 秒心跳保活），实时筛选 `s:0 / d.extra.type = message_btn_click` 通过 `kook-button-click` 推给前端驱动 `T05B`（5 分钟频道投票 + 断线自动切房主兜底）与 `T05C`（开盘小号自助认领 + 原地 update 原卡）。
+  - **国服 LCU 100% 纯只读原生监听（[`src-tauri/src/lcu.rs`](../src-tauri/src/lcu.rs)）**：
+    - `lcu_discover` 仅通过只读 CIM 查询 `LeagueClientUx.exe` 启动参数（检测 WeGame 权限拦截并提示管理员运行）；`lcu_get_json` 强制白名单路径 + 硬编码 `GET`；`lcu_watcher_start` 通过 LCU 本地 WebSocket 仅订阅 `OnJsonApiEvent_lol-gameflow_v1_gameflow-phase`，实现**对局进行中零 HTTP 轮询**。
+  - **Windows 原生剪贴板（[`src-tauri/src/clipboard.rs`](../src-tauri/src/clipboard.rs)）**：UTF-16LE + BOM 写入 `clip.exe`（`CREATE_NO_WINDOW` 无黑框，保留中文）。
+  - **前端 IPC 接线（[`src/ui/runtime/tauri-bridge.ts`](../src/ui/runtime/tauri-bridge.ts)、[`src/ui/runtime/session.ts`](../src/ui/runtime/session.ts)、[`src/ui/App.tsx`](../src/ui/App.tsx)）**：桌面端自动启用原生 KOOK 通道、实时 WebSocket 按钮联动、顶部「开启国服只读监听」与原生剪贴板；纯浏览器 `npm run dev` 保持零报错降级兼容。
+- **变更文件**：
+  - `src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/tauri.conf.json`、`src-tauri/src/main.rs`、`src-tauri/src/kook.rs`、`src-tauri/src/lcu.rs`、`src-tauri/src/clipboard.rs`
+  - `src/ui/runtime/tauri-bridge.ts`、`src/ui/runtime/tauri-bridge.test.ts`、`src/ui/runtime/session.ts`、`src/ui/App.tsx`、`package.json`、`package-lock.json`
+  - `docs/TASKS.md`、`docs/STATUS.md`
+- **验证结果**：
+  - `cargo test`：**5 / 5 全部通过**（含 KOOK URL 白名单、按钮事件过滤、LCU 只读白名单、gameflow WS 解析与 Rust 源码 ACE 安全红线静态自检）。
+  - `npm test`：**61 / 61 全部通过**（含新增原生桥接联调单测）。
+  - `npm run build`：`tsc --noEmit && vite build` 零错误通过。
+  - `npm run tauri -- build --no-bundle -- --locked`：Windows Release 打包成功，生成 `rift-redpacket-helper.exe`（26.69 MB）与 `WebView2Loader.dll`。
+- **建议下一棒接手**：
+  - 直接双击 `rift-redpacket-helper.exe`（与同目录 `WebView2Loader.dll` 一起）在国服五排开黑实测：配置 KOOK Bot Token/频道、点击「开启国服只读监听」、发开盘卡、实测赛后自动采集与频道按钮投票；
+  - 将首局脱敏对局 JSON 落盘至 `fixtures/private/` 并跑 `npm run calibrate` 完成 `T07` 实机核对与权重微调。
 
 ### [2026-12-09 19:30] 872216051bill / Antigravity — 完成 Windows Tauri Release 打包验证 & 阶段交接
 - **完成内容**：
