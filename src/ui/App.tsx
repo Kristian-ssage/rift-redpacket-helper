@@ -10,6 +10,8 @@ import {
   type VerdictCard,
 } from '../shared';
 import { evaluateMatch } from '../billing';
+import { createReadOnlyCollector, type ReadOnlyMatchCollector } from '../lcu';
+import type { OpeningClaimSession, VotingSession } from '../notifier';
 import { StartupPanel } from './components/StartupPanel';
 import { SettingsPanel } from './components/SettingsPanel';
 import { VerdictDesk } from './components/VerdictDesk';
@@ -24,14 +26,24 @@ import {
 } from './mock/adapter';
 import {
   ARBITRATION_TIMEOUT_MS,
+  createRuntimeClipboard,
   createRuntimeNotifier,
   createRuntimeOpeningSession,
+  createRuntimeVotingSession,
   finalizeActiveRound,
   processMatchSnapshot,
   verdictToPlainText,
   type ActiveRound,
   type LockedRoundRecord,
 } from './runtime/session';
+import {
+  createTauriLcuClient,
+  isTauriRuntime,
+  startNativeKookGateway,
+  startNativeLcuWatcher,
+  type NativeKookGatewayHandle,
+  type NativeLcuWatcherHandle,
+} from './runtime/tauri-bridge';
 
 type Tab = 'desk' | 'settings' | 'ledger';
 
@@ -42,6 +54,7 @@ const NAV: { id: Tab; label: string }[] = [
 ];
 
 export function App() {
+  const nativeMode = isTauriRuntime();
   const [sessionId] = useState(() => `night-${new Date().toISOString().slice(0, 10)}`);
   const [config, setConfig] = useState<AppConfig>(() => AppConfigSchema.parse({}));
   const [players, setPlayers] = useState<MatchPlayerRef[]>(() => OUR_PLAYERS);
@@ -56,31 +69,117 @@ export function App() {
   const [copyNote, setCopyNote] = useState('');
   const [openingStatus, setOpeningStatus] = useState('');
   const [intakeError, setIntakeError] = useState('');
+  const [kookWsConnected, setKookWsConnected] = useState(false);
+  const [lcuStatusText, setLcuStatusText] = useState(nativeMode ? '国服监听未开启' : '浏览器模式');
+  const [lcuWatching, setLcuWatching] = useState(false);
 
   // 单实例 Notifier，同一配置内复用以保证按 channel + matchId/sessionId 幂等防重发。
   const notifier = useMemo(() => createRuntimeNotifier(config), [config]);
   const deliveredRoundRef = useRef<Set<number>>(new Set());
+  const openingSessionRef = useRef<OpeningClaimSession | null>(null);
+  const votingSessionRef = useRef<VotingSession | null>(null);
+  const votingRoundIndexRef = useRef<number | null>(null);
+  const kookGatewayRef = useRef<NativeKookGatewayHandle | null>(null);
+  const lcuWatcherRef = useRef<NativeLcuWatcherHandle | null>(null);
+  const lcuCollectorRef = useRef<ReadOnlyMatchCollector | null>(null);
+  const importSnapshotRef = useRef<(snapshot: MatchSnapshot, fileName: string) => void>(() => {});
 
-  // 5 分钟倒计时：仅作用于尚未锁定的仲裁局，超时按 T04 铁律自动锁定。
+  // Tauri 桌面端自动接入 KOOK 官方 WebSocket 网关，实时驱动 T05C 开盘认领与 T05B 5 分钟频道投票。
+  useEffect(() => {
+    const token = config.kook?.botToken;
+    if (!nativeMode || !token) {
+      setKookWsConnected(false);
+      return;
+    }
+    let cancelled = false;
+    void startNativeKookGateway({
+      botToken: token,
+      onStatus: (status) => {
+        if (cancelled) return;
+        setKookWsConnected(status.connected);
+        if (!status.connected) {
+          votingSessionRef.current?.noteDisconnected();
+        }
+      },
+      onButtonClick: (evt) => {
+        if (cancelled) return;
+        // 1. 尝试交由 T05C 开盘认领会话处理并原地更新开盘卡
+        const openSession = openingSessionRef.current;
+        if (openSession) {
+          const res = openSession.handleEvent(evt);
+          if (res.accepted) {
+            const persisted = openSession.getPersistentBindings();
+            setConfig((prev) =>
+              prev.kook
+                ? { ...prev, kook: { ...prev.kook, userIdsByPlayerId: persisted } }
+                : prev,
+            );
+            setOpeningStatus(`收到 KOOK 小号自助认领，已自动记住绑定并同步更新原卡。`);
+            void openSession.syncCard();
+            return;
+          }
+        }
+        // 2. 尝试交由 T05B 5 分钟投票会话处理，锁定后立即结算并原地更新投票卡
+        const voteSession = votingSessionRef.current;
+        if (voteSession) {
+          const res = voteSession.handleEvent(evt, Date.now());
+          if (res.accepted && res.state.phase === 'locked' && res.state.decision) {
+            const lockedDecision = res.state.decision;
+            setRound((prev) =>
+              prev && !prev.card
+                ? finalizeActiveRound(prev, lockedDecision, false, Date.now())
+                : prev,
+            );
+          }
+        }
+      },
+    }).then((handle) => {
+      if (cancelled) {
+        void handle.stop();
+      } else {
+        kookGatewayRef.current = handle;
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      const handle = kookGatewayRef.current;
+      kookGatewayRef.current = null;
+      if (handle) void handle.stop();
+    };
+  }, [nativeMode, config.kook?.botToken]);
+
+  // 卸载时清理 LCU 监听连接
+  useEffect(() => {
+    return () => {
+      const handle = lcuWatcherRef.current;
+      lcuWatcherRef.current = null;
+      if (handle) void handle.stop();
+    };
+  }, []);
+
+  // 5 分钟倒计时：同步驱动 UI 倒计时与 T05B VotingSession.tick，超时按 T04 铁律自动锁定。
   useEffect(() => {
     if (!round || round.card || round.deadlineMs === null) return;
     const deadlineMs = round.deadlineMs;
     const tick = () => {
-      const left = Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000));
+      const now = Date.now();
+      votingSessionRef.current?.tick(now);
+      const left = Math.max(0, Math.ceil((deadlineMs - now) / 1000));
       setRound((prev) => {
         if (!prev || prev.card || prev.deadlineMs !== deadlineMs) return prev;
         return left > 0
           ? prev.secondsLeft === left
             ? prev
             : { ...prev, secondsLeft: left }
-          : finalizeActiveRound(prev, { kind: 'useDefault' }, true, Date.now());
+          : finalizeActiveRound(prev, { kind: 'useDefault' }, true, now);
       });
     };
     const id = window.setInterval(tick, 250);
     return () => window.clearInterval(id);
   }, [round?.deadlineMs, round?.card]);
 
-  // 卡片一经锁定即刻写入本晚记录，更新连败计数，并调用 T05 Notifier 推送 KOOK / 剪贴板保底。
+  // 卡片一经锁定即刻写入本晚记录、更新连败计数，并走 T05B 原卡更新或 T05 Notifier 推送最终卡。
   useEffect(() => {
     if (!round?.card) return;
     const { card, index, draft } = round;
@@ -91,7 +190,44 @@ export function App() {
     if (deliveredRoundRef.current.has(index)) return;
     deliveredRoundRef.current.add(index);
 
-    void notifier.notifyVerdict(card).then((res) => {
+    const activeVoting =
+      votingRoundIndexRef.current === index ? votingSessionRef.current : null;
+
+    const deliver = async () => {
+      if (activeVoting) {
+        const settleRes = await activeVoting.settle(card);
+        if (settleRes.status === 'updated' || settleRes.status === 'already_updated') {
+          const clip = createRuntimeClipboard();
+          if (config.copyToClipboard && clip?.available) {
+            await clip.copy(verdictToPlainText(card));
+          }
+          setRound((prev) =>
+            prev && prev.index === index
+              ? { ...prev, deliveryNote: '已原地更新 KOOK 投票卡为唯一最终判决书（按钮已移除）。' }
+              : prev,
+          );
+          return;
+        }
+        if (settleRes.status === 'skipped_create_unknown') {
+          setRound((prev) =>
+            prev && prev.index === index
+              ? { ...prev, deliveryNote: '原投票卡送达未知，为防重复发卡已保留本地纯文本供手动转发。' }
+              : prev,
+          );
+          return;
+        }
+        // 仅明确未发布（send_final_via_notifier）时才降级调用 T05 发送最终卡
+        if (settleRes.status !== 'send_final_via_notifier') {
+          setRound((prev) =>
+            prev && prev.index === index
+              ? { ...prev, deliveryNote: `原投票卡更新状态：${settleRes.status}，已保留本地文本保底。` }
+              : prev,
+          );
+          return;
+        }
+      }
+
+      const res = await notifier.notifyVerdict(card);
       const text =
         res.send.status === 'delivered'
           ? `已直推 KOOK 频道（msg_id=${res.send.msgId ?? 'ok'}）${res.clipboard.status === 'copied' ? '，并同步复制纯文本' : ''}。`
@@ -101,8 +237,10 @@ export function App() {
               : '未配置 KOOK，可在右侧直接复制最终卡纯文本。'
             : `KOOK 推送状态：${res.send.status}（${res.send.reason ?? '已触发剪贴板保底'}）。`;
       setRound((prev) => (prev && prev.index === index ? { ...prev, deliveryNote: text } : prev));
-    });
-  }, [round?.card, round?.index, notifier]);
+    };
+
+    void deliver();
+  }, [round?.card, round?.index, notifier, config.copyToClipboard]);
 
   const confirmStartup = async (
     amounts: NightAmounts,
@@ -123,10 +261,11 @@ export function App() {
         players,
       });
       if (opening) {
+        openingSessionRef.current = opening;
         const res = await opening.start();
         setOpeningStatus(
           res.status === 'delivered'
-            ? `KOOK 开盘认领卡已发送（msg_id=${res.state.msgId ?? 'ok'}）。`
+            ? `KOOK 开盘认领卡已发送（msg_id=${res.state.msgId ?? 'ok'}），队友点击按钮将自动认领并原地更新。`
             : `KOOK 开盘卡发送未完成（${res.status}: ${res.reason ?? '请检查频道与 Token'}），已进入裁判台。`,
         );
       }
@@ -163,6 +302,27 @@ export function App() {
           : '',
       deliveryNote: '',
     };
+
+    votingSessionRef.current = null;
+    votingRoundIndexRef.current = null;
+    if (needsArbitration && params.lockedConfig.kook) {
+      const voteSession = createRuntimeVotingSession({
+        draft: params.draft,
+        config: params.lockedConfig,
+        players,
+        nowMs: Date.now(),
+      });
+      if (voteSession) {
+        votingSessionRef.current = voteSession;
+        votingRoundIndexRef.current = index;
+        if (nativeMode && !kookWsConnected) {
+          voteSession.noteDisconnected();
+        } else {
+          void voteSession.start();
+        }
+      }
+    }
+
     setRound(base);
   };
 
@@ -222,11 +382,66 @@ export function App() {
       draft: result.draft,
     });
   };
+  importSnapshotRef.current = importSnapshot;
+
+  const toggleLcuWatcher = async () => {
+    if (!nativeMode) return;
+    if (lcuWatching) {
+      const handle = lcuWatcherRef.current;
+      lcuWatcherRef.current = null;
+      lcuCollectorRef.current = null;
+      if (handle) await handle.stop();
+      setLcuWatching(false);
+      setLcuStatusText('国服监听已停止');
+      return;
+    }
+
+    setLcuStatusText('正在探测 LeagueClientUx.exe…');
+    const handle = await startNativeLcuWatcher({
+      onStatus: (status) => {
+        setLcuWatching(status.connected);
+        setLcuStatusText(status.hint);
+      },
+      onPhase: (gameflowPhase) => {
+        const collector = lcuCollectorRef.current;
+        if (!collector) return;
+        void collector.handleGameflowPhase(gameflowPhase).then((res) => {
+          if (gameflowPhase === 'Lobby') {
+            const premade = collector.getCachedPremade();
+            if (premade.length === 5) {
+              setPlayers(premade);
+              setLcuStatusText('大厅已缓存 5 人五排名单（纯只读）');
+            }
+          }
+          if (!res) return;
+          if (res.status === 'collected' && res.snapshot) {
+            importSnapshotRef.current(res.snapshot, `LCU-${res.snapshot.matchId}`);
+          } else if (res.status === 'manual_review' && res.eligibility) {
+            setIntakeError(res.eligibility.message);
+          }
+        });
+      },
+    });
+    lcuWatcherRef.current = handle;
+    if (handle.status.connected && handle.credentials) {
+      lcuCollectorRef.current = createReadOnlyCollector({
+        lcu: createTauriLcuClient(handle.credentials),
+      });
+      setLcuWatching(true);
+    } else {
+      setLcuWatching(false);
+    }
+  };
 
   const decide = (decision: ArbitrationDecision) => {
+    const now = Date.now();
+    const activeVoting = votingSessionRef.current;
+    if (activeVoting && activeVoting.getState().phase !== 'locked') {
+      activeVoting.noteDisconnected();
+      activeVoting.submitHostDecision(decision, now);
+    }
     setRound((prev) => {
       if (!prev || prev.card) return prev;
-      const now = Date.now();
       if (prev.deadlineMs !== null && now >= prev.deadlineMs) {
         return finalizeActiveRound(prev, { kind: 'useDefault' }, true, now);
       }
@@ -244,6 +459,8 @@ export function App() {
     setCopyNote('');
     setIntakeError('');
     deliveredRoundRef.current.clear();
+    votingSessionRef.current = null;
+    votingRoundIndexRef.current = null;
     setTab('desk');
   };
 
@@ -270,12 +487,13 @@ export function App() {
 
   const copyText = async () => {
     if (!plainText) return;
-    try {
-      await navigator.clipboard.writeText(plainText);
-      setCopyNote('已复制最终判决书纯文本到系统剪贴板。');
-    } catch {
-      setCopyNote('剪贴板不可用，请直接选中下方文本框手动复制。');
-    }
+    const clip = createRuntimeClipboard();
+    const ok = clip?.available ? await clip.copy(plainText) : false;
+    setCopyNote(
+      ok
+        ? '已复制最终判决书纯文本到系统剪贴板。'
+        : '剪贴板不可用，请直接选中下方文本框手动复制。',
+    );
   };
 
   if (phase === 'startup') {
@@ -299,8 +517,22 @@ export function App() {
           </span>
         </div>
         <div className="topbar__right">
+          {nativeMode && (
+            <button
+              type="button"
+              className={`btn ${lcuWatching ? 'btn--gold' : 'btn--ghost'} btn--small`}
+              onClick={toggleLcuWatcher}
+              title={lcuStatusText}
+            >
+              {lcuWatching ? '国服只读监听中' : '开启国服只读监听'}
+            </button>
+          )}
           <span className={`badge ${config.kook ? 'badge--gold' : 'badge--quiet'}`}>
-            {config.kook ? `KOOK 频道 ${config.kook.channelId}` : '本地剪贴板模式'}
+            {config.kook
+              ? nativeMode
+                ? `KOOK ${kookWsConnected ? '实时已连' : '直推就绪'}`
+                : `KOOK 频道 ${config.kook.channelId}`
+              : '本地剪贴板模式'}
           </span>
           <button
             type="button"
@@ -322,7 +554,7 @@ export function App() {
           <div className="rail__brand">
             <span className="eyebrow">DESK REFEREE</span>
             <strong>赛后裁判台</strong>
-            <small>v1.0 · 全模块接线</small>
+            <small>{nativeMode ? 'v1.0 · Tauri 原生桌面端' : 'v1.0 · Web 预览模式'}</small>
           </div>
 
           <nav className="rail__nav" aria-label="页面导航">
@@ -381,6 +613,11 @@ export function App() {
         </aside>
 
         <main className="workspace" id="main-content">
+          {nativeMode && lcuStatusText && tab === 'desk' && (
+            <p className="notice" role="status" style={{ marginBottom: 10 }}>
+              国服 LCU：{lcuStatusText}
+            </p>
+          )}
           {openingStatus && tab === 'desk' && (
             <p className="notice" role="status" style={{ marginBottom: 14 }}>
               {openingStatus}

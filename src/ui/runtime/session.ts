@@ -23,13 +23,20 @@ import {
 import {
   createNotifier,
   createOpeningClaimSession,
+  createVotingSession,
   nightLedgerToPlainText,
   verdictToPlainText,
   type ClipboardAdapter,
   type FetchLike,
   type Notifier,
   type OpeningClaimSession,
+  type VotingSession,
 } from '../../notifier';
+import {
+  createTauriClipboard,
+  createTauriKookFetch,
+  isTauriRuntime,
+} from './tauri-bridge';
 
 export interface ActiveRound {
   index: number;
@@ -121,13 +128,23 @@ export function createBrowserFetch(): FetchLike {
   };
 }
 
+/** 自动按运行环境选择网络通道：Tauri 桌面端走 Rust 原生 HTTP 代理，纯浏览器走 fetch。 */
+export function createRuntimeFetch(): FetchLike {
+  return isTauriRuntime() ? createTauriKookFetch() : createBrowserFetch();
+}
+
+/** 自动按运行环境选择剪贴板通道：Tauri 桌面端走 Rust 原生 clip.exe/pbcopy，纯浏览器走 navigator.clipboard。 */
+export function createRuntimeClipboard(): ClipboardAdapter | undefined {
+  return isTauriRuntime() ? createTauriClipboard() : createBrowserClipboard();
+}
+
 export function createRuntimeNotifier(
   config: AppConfig,
   deps?: { fetch?: FetchLike; clipboard?: ClipboardAdapter },
 ): Notifier {
   return createNotifier(config, {
-    fetch: deps?.fetch ?? createBrowserFetch(),
-    clipboard: deps?.clipboard ?? createBrowserClipboard(),
+    fetch: deps?.fetch ?? createRuntimeFetch(),
+    clipboard: deps?.clipboard ?? createRuntimeClipboard(),
   });
 }
 
@@ -147,7 +164,29 @@ export function createRuntimeOpeningSession(params: {
       players: params.players,
       initialBindings: params.config.kook.userIdsByPlayerId,
     },
-    { fetch: params.fetch ?? createBrowserFetch() },
+    { fetch: params.fetch ?? createRuntimeFetch() },
+  );
+}
+
+export function createRuntimeVotingSession(params: {
+  draft: BillingDraft;
+  config: AppConfig;
+  players: MatchPlayerRef[];
+  nowMs: number;
+  fetch?: FetchLike;
+}): VotingSession | null {
+  if (!params.config.kook || !params.draft.request) return null;
+  return createVotingSession(
+    {
+      request: params.draft.request,
+      userIdsByPlayerId: params.config.kook.userIdsByPlayerId,
+      players: params.players,
+      channelId: params.config.kook.channelId,
+      nowMs: params.nowMs,
+      roundId: params.draft.matchId,
+      botToken: params.config.kook.botToken,
+    },
+    { fetch: params.fetch ?? createRuntimeFetch() },
   );
 }
 
