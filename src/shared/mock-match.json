@@ -1,0 +1,405 @@
+{
+  "matchId": "mock-match-001",
+  "endedAt": "2026-12-09T13:34:40Z",
+  "durationMs": 2080000,
+  "mapId": 11,
+  "gameMode": "CLASSIC",
+  "queueId": 430,
+  "ourTeamId": 100,
+  "winningTeamId": 200,
+  "premadePlayerIds": [
+    "mock-player-01",
+    "mock-player-02",
+    "mock-player-03",
+    "mock-player-04",
+    "mock-player-05"
+  ],
+  "players": [
+    {
+      "playerId": "mock-player-01",
+      "displayName": "模拟上单",
+      "participantId": 1,
+      "teamId": 100,
+      "role": "TOP",
+      "champion": "Ornn",
+      "afk": false,
+      "stats": {
+        "kills": 2,
+        "deaths": 4,
+        "assists": 9,
+        "damageToChampions": 16420,
+        "damageTaken": 35200,
+        "turretDamage": 4600,
+        "goldEarned": 12500,
+        "visionScore": 18,
+        "crowdControlSeconds": 34,
+        "allyHealing": 0,
+        "allyShielding": 0,
+        "killParticipation": 0.5789,
+        "epicMonsterParticipation": 1,
+        "challenges": {
+          "teamDamagePercentage": 0.17
+        }
+      }
+    },
+    {
+      "playerId": "mock-player-02",
+      "displayName": "模拟打野",
+      "participantId": 2,
+      "teamId": 100,
+      "role": "JUNGLE",
+      "champion": "Vi",
+      "afk": false,
+      "stats": {
+        "kills": 6,
+        "deaths": 3,
+        "assists": 12,
+        "damageToChampions": 20531,
+        "damageTaken": 29263,
+        "turretDamage": 2300,
+        "goldEarned": 14843,
+        "visionScore": 35,
+        "crowdControlSeconds": 30,
+        "allyHealing": 0,
+        "allyShielding": 0,
+        "killParticipation": 0.9474,
+        "epicMonsterParticipation": 4,
+        "challenges": {
+          "teamDamagePercentage": 0.2
+        }
+      }
+    },
+    {
+      "playerId": "mock-player-03",
+      "displayName": "模拟中单",
+      "participantId": 3,
+      "teamId": 100,
+      "role": "MIDDLE",
+      "champion": "Ahri",
+      "afk": false,
+      "stats": {
+        "kills": 3,
+        "deaths": 5,
+        "assists": 7,
+        "damageToChampions": 25372,
+        "damageTaken": 18526,
+        "turretDamage": 3500,
+        "goldEarned": 14286,
+        "visionScore": 24,
+        "crowdControlSeconds": 25,
+        "allyHealing": 0,
+        "allyShielding": 0,
+        "killParticipation": 0.5263,
+        "epicMonsterParticipation": 3,
+        "challenges": {
+          "teamDamagePercentage": 0.25
+        }
+      }
+    },
+    {
+      "playerId": "mock-player-04",
+      "displayName": "模拟AD",
+      "participantId": 4,
+      "teamId": 100,
+      "role": "BOTTOM",
+      "champion": "Jinx",
+      "afk": false,
+      "stats": {
+        "kills": 7,
+        "deaths": 4,
+        "assists": 8,
+        "damageToChampions": 32793,
+        "damageTaken": 16489,
+        "turretDamage": 7200,
+        "goldEarned": 16529,
+        "visionScore": 27,
+        "crowdControlSeconds": 12,
+        "allyHealing": 0,
+        "allyShielding": 0,
+        "killParticipation": 0.7895,
+        "epicMonsterParticipation": 2,
+        "challenges": {
+          "teamDamagePercentage": 0.32
+        }
+      }
+    },
+    {
+      "playerId": "mock-player-05",
+      "displayName": "模拟辅助",
+      "participantId": 5,
+      "teamId": 100,
+      "role": "UTILITY",
+      "champion": "Leona",
+      "afk": false,
+      "stats": {
+        "kills": 1,
+        "deaths": 4,
+        "assists": 13,
+        "damageToChampions": 8124,
+        "damageTaken": 33052,
+        "turretDamage": 900,
+        "goldEarned": 10272,
+        "visionScore": 82,
+        "crowdControlSeconds": 50,
+        "allyHealing": 0,
+        "allyShielding": 620,
+        "killParticipation": 0.7368,
+        "epicMonsterParticipation": 3,
+        "challenges": {
+          "teamDamagePercentage": 0.06
+        }
+      }
+    },
+    {
+      "playerId": "mock-player-06",
+      "displayName": "模拟对手1",
+      "participantId": 6,
+      "teamId": 200,
+      "role": "TOP",
+      "champion": "Garen",
+      "afk": false,
+      "stats": {
+        "kills": 4,
+        "deaths": 3,
+        "assists": 7,
+        "damageToChampions": 18575,
+        "damageTaken": 36515,
+        "turretDamage": 4600,
+        "goldEarned": 12715,
+        "visionScore": 18,
+        "crowdControlSeconds": 34,
+        "allyHealing": 0,
+        "allyShielding": 0,
+        "killParticipation": 0.55,
+        "epicMonsterParticipation": 1,
+        "challenges": {
+          "teamDamagePercentage": 0.17
+        }
+      }
+    },
+    {
+      "playerId": "mock-player-07",
+      "displayName": "模拟对手2",
+      "participantId": 7,
+      "teamId": 200,
+      "role": "JUNGLE",
+      "champion": "XinZhao",
+      "afk": false,
+      "stats": {
+        "kills": 4,
+        "deaths": 4,
+        "assists": 10,
+        "damageToChampions": 22686,
+        "damageTaken": 30578,
+        "turretDamage": 2300,
+        "goldEarned": 15058,
+        "visionScore": 35,
+        "crowdControlSeconds": 30,
+        "allyHealing": 0,
+        "allyShielding": 0,
+        "killParticipation": 0.7,
+        "epicMonsterParticipation": 4,
+        "challenges": {
+          "teamDamagePercentage": 0.2
+        }
+      }
+    },
+    {
+      "playerId": "mock-player-08",
+      "displayName": "模拟对手3",
+      "participantId": 8,
+      "teamId": 200,
+      "role": "MIDDLE",
+      "champion": "Viktor",
+      "afk": false,
+      "stats": {
+        "kills": 6,
+        "deaths": 4,
+        "assists": 8,
+        "damageToChampions": 27527,
+        "damageTaken": 19841,
+        "turretDamage": 3500,
+        "goldEarned": 14501,
+        "visionScore": 24,
+        "crowdControlSeconds": 25,
+        "allyHealing": 0,
+        "allyShielding": 0,
+        "killParticipation": 0.7,
+        "epicMonsterParticipation": 3,
+        "challenges": {
+          "teamDamagePercentage": 0.25
+        }
+      }
+    },
+    {
+      "playerId": "mock-player-09",
+      "displayName": "模拟对手4",
+      "participantId": 9,
+      "teamId": 200,
+      "role": "BOTTOM",
+      "champion": "Ezreal",
+      "afk": false,
+      "stats": {
+        "kills": 5,
+        "deaths": 5,
+        "assists": 10,
+        "damageToChampions": 34948,
+        "damageTaken": 17804,
+        "turretDamage": 7200,
+        "goldEarned": 16744,
+        "visionScore": 27,
+        "crowdControlSeconds": 12,
+        "allyHealing": 0,
+        "allyShielding": 0,
+        "killParticipation": 0.75,
+        "epicMonsterParticipation": 2,
+        "challenges": {
+          "teamDamagePercentage": 0.32
+        }
+      }
+    },
+    {
+      "playerId": "mock-player-10",
+      "displayName": "模拟对手5",
+      "participantId": 10,
+      "teamId": 200,
+      "role": "UTILITY",
+      "champion": "Braum",
+      "afk": false,
+      "stats": {
+        "kills": 1,
+        "deaths": 3,
+        "assists": 14,
+        "damageToChampions": 10279,
+        "damageTaken": 34367,
+        "turretDamage": 900,
+        "goldEarned": 10487,
+        "visionScore": 82,
+        "crowdControlSeconds": 50,
+        "allyHealing": 0,
+        "allyShielding": 620,
+        "killParticipation": 0.75,
+        "epicMonsterParticipation": 3,
+        "challenges": {
+          "teamDamagePercentage": 0.06
+        }
+      }
+    }
+  ],
+  "timeline": {
+    "frames": [
+      {
+        "timestampMs": 0,
+        "participants": [
+          {"participantId": 1, "position": {"x": 560, "y": 500}, "totalGold": 500, "experience": 0, "alive": true},
+          {"participantId": 2, "position": {"x": 560, "y": 500}, "totalGold": 500, "experience": 0, "alive": true},
+          {"participantId": 3, "position": {"x": 560, "y": 500}, "totalGold": 500, "experience": 0, "alive": true},
+          {"participantId": 4, "position": {"x": 560, "y": 500}, "totalGold": 500, "experience": 0, "alive": true},
+          {"participantId": 5, "position": {"x": 560, "y": 500}, "totalGold": 500, "experience": 0, "alive": true},
+          {"participantId": 6, "position": {"x": 14000, "y": 14000}, "totalGold": 500, "experience": 0, "alive": true},
+          {"participantId": 7, "position": {"x": 14000, "y": 14000}, "totalGold": 500, "experience": 0, "alive": true},
+          {"participantId": 8, "position": {"x": 14000, "y": 14000}, "totalGold": 500, "experience": 0, "alive": true},
+          {"participantId": 9, "position": {"x": 14000, "y": 14000}, "totalGold": 500, "experience": 0, "alive": true},
+          {"participantId": 10, "position": {"x": 14000, "y": 14000}, "totalGold": 500, "experience": 0, "alive": true}
+        ]
+      },
+      {
+        "timestampMs": 1800000,
+        "participants": [
+          {"participantId": 1, "position": {"x": 6000, "y": 9500}, "totalGold": 10400, "experience": 12450, "alive": true},
+          {"participantId": 2, "position": {"x": 5000, "y": 10400}, "totalGold": 10550, "experience": 12720, "alive": true},
+          {"participantId": 3, "position": {"x": 5300, "y": 9800}, "totalGold": 10700, "experience": 12990, "alive": true},
+          {"participantId": 4, "position": {"x": 5500, "y": 9750}, "totalGold": 10850, "experience": 13260, "alive": true},
+          {"participantId": 5, "position": {"x": 5400, "y": 9900}, "totalGold": 11000, "experience": 13530, "alive": true},
+          {"participantId": 6, "position": {"x": 4300, "y": 10500}, "totalGold": 11150, "experience": 13800, "alive": true},
+          {"participantId": 7, "position": {"x": 4600, "y": 10500}, "totalGold": 11300, "experience": 14070, "alive": true},
+          {"participantId": 8, "position": {"x": 4750, "y": 10350}, "totalGold": 11450, "experience": 14340, "alive": true},
+          {"participantId": 9, "position": {"x": 4800, "y": 10200}, "totalGold": 11600, "experience": 14610, "alive": true},
+          {"participantId": 10, "position": {"x": 4700, "y": 10450}, "totalGold": 11750, "experience": 14880, "alive": true}
+        ]
+      },
+      {
+        "timestampMs": 1860000,
+        "participants": [
+          {"participantId": 1, "position": {"x": 6000, "y": 9500}, "totalGold": 10730, "experience": 12865, "alive": true},
+          {"participantId": 2, "position": {"x": 5000, "y": 10400}, "totalGold": 10885, "experience": 13144, "alive": true},
+          {"participantId": 3, "position": {"x": 5300, "y": 9800}, "totalGold": 11040, "experience": 13423, "alive": true},
+          {"participantId": 4, "position": {"x": 5500, "y": 9750}, "totalGold": 11195, "experience": 13702, "alive": true},
+          {"participantId": 5, "position": {"x": 5400, "y": 9900}, "totalGold": 11350, "experience": 13981, "alive": true},
+          {"participantId": 6, "position": {"x": 4300, "y": 10500}, "totalGold": 11505, "experience": 14260, "alive": true},
+          {"participantId": 7, "position": {"x": 4600, "y": 10500}, "totalGold": 11660, "experience": 14539, "alive": true},
+          {"participantId": 8, "position": {"x": 4750, "y": 10350}, "totalGold": 11815, "experience": 14818, "alive": true},
+          {"participantId": 9, "position": {"x": 4800, "y": 10200}, "totalGold": 11970, "experience": 15097, "alive": true},
+          {"participantId": 10, "position": {"x": 4700, "y": 10450}, "totalGold": 12125, "experience": 15376, "alive": true}
+        ]
+      },
+      {
+        "timestampMs": 1980000,
+        "participants": [
+          {"participantId": 1, "position": {"x": 3900, "y": 5100}, "totalGold": 11390, "experience": 13695, "alive": true},
+          {"participantId": 2, "position": {"x": 4300, "y": 5200}, "totalGold": 11555, "experience": 13992, "alive": true},
+          {"participantId": 3, "position": {"x": 9500, "y": 10200}, "totalGold": 11720, "experience": 14289, "alive": true},
+          {"participantId": 4, "position": {"x": 4100, "y": 5350}, "totalGold": 11885, "experience": 14586, "alive": true},
+          {"participantId": 5, "position": {"x": 4200, "y": 5450}, "totalGold": 12050, "experience": 14883, "alive": true},
+          {"participantId": 6, "position": {"x": 9050, "y": 9900}, "totalGold": 12215, "experience": 15180, "alive": true},
+          {"participantId": 7, "position": {"x": 9300, "y": 9850}, "totalGold": 12380, "experience": 15477, "alive": true},
+          {"participantId": 8, "position": {"x": 9600, "y": 10100}, "totalGold": 12545, "experience": 15774, "alive": true},
+          {"participantId": 9, "position": {"x": 9400, "y": 10000}, "totalGold": 12710, "experience": 16071, "alive": true},
+          {"participantId": 10, "position": {"x": 9800, "y": 10300}, "totalGold": 12875, "experience": 16368, "alive": true}
+        ]
+      },
+      {
+        "timestampMs": 2040000,
+        "participants": [
+          {"participantId": 1, "position": {"x": 3900, "y": 5100}, "totalGold": 11720, "experience": 14110, "alive": true},
+          {"participantId": 2, "position": {"x": 4300, "y": 5200}, "totalGold": 11890, "experience": 14416, "alive": true},
+          {"participantId": 3, "position": {"x": 9500, "y": 10200}, "totalGold": 12060, "experience": 14722, "alive": false},
+          {"participantId": 4, "position": {"x": 4100, "y": 5350}, "totalGold": 12230, "experience": 15028, "alive": true},
+          {"participantId": 5, "position": {"x": 4200, "y": 5450}, "totalGold": 12400, "experience": 15334, "alive": true},
+          {"participantId": 6, "position": {"x": 9050, "y": 9900}, "totalGold": 12570, "experience": 15640, "alive": true},
+          {"participantId": 7, "position": {"x": 9300, "y": 9850}, "totalGold": 12740, "experience": 15946, "alive": true},
+          {"participantId": 8, "position": {"x": 9600, "y": 10100}, "totalGold": 12910, "experience": 16252, "alive": true},
+          {"participantId": 9, "position": {"x": 9400, "y": 10000}, "totalGold": 13080, "experience": 16558, "alive": true},
+          {"participantId": 10, "position": {"x": 9800, "y": 10300}, "totalGold": 13250, "experience": 16864, "alive": true}
+        ]
+      }
+    ],
+    "events": [
+      {
+        "type": "epicMonsterKill",
+        "timestampMs": 1820000,
+        "monster": "baron",
+        "teamId": 100,
+        "killerId": 2,
+        "assistingParticipantIds": [],
+        "stolen": true
+      },
+      {
+        "type": "championKill",
+        "timestampMs": 2032000,
+        "victimId": 3,
+        "killerId": 8,
+        "assistingParticipantIds": [
+          7
+        ],
+        "position": {
+          "x": 9500,
+          "y": 10200
+        }
+      },
+      {
+        "type": "buildingKill",
+        "timestampMs": 2060000,
+        "building": "inhibitor",
+        "destroyedTeamId": 100,
+        "lane": "MIDDLE",
+        "killerId": 9
+      },
+      {
+        "type": "gameEnd",
+        "timestampMs": 2080000,
+        "winningTeamId": 200
+      }
+    ]
+  }
+}

@@ -18,6 +18,7 @@ logs/
 node_modules/
 dist/
 target/
+/src-tauri/gen/
 __pycache__/
 *.pyc
 .venv/

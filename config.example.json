@@ -1,0 +1,14 @@
+{
+  "amounts": {
+    "lightYuan": 2,
+    "heavyYuan": 5,
+    "atonementYuan": 5,
+    "consolationPerPlayerYuan": 1
+  },
+  "features": {
+    "mvpExemption": true,
+    "highlightImmunity": true,
+    "losingStreakFuse": true
+  },
+  "copyToClipboard": true
+}

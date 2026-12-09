@@ -19,6 +19,29 @@
 
 ---
 
+## 本地开发
+
+前端使用 Node.js 22.12+（Node 22）或 Node.js 24+。启动桌面端还需要 Rust stable 和系统构建依赖。Windows 依赖见 [Tauri 环境要求](https://v2.tauri.app/start/prerequisites/)。
+
+```sh
+npm ci
+npm test
+npm run build
+npm run tauri -- dev
+```
+
+`npm run dev` 可以单独启动前端。当前窗口是工程启动页。各业务模块都从 [src/shared/index.ts](./src/shared/index.ts) 引入共享类型，使用 [mock-match.json](./src/shared/mock-match.json) 在无客户端的环境联调。配置校验及默认值见 [config.example.json](./config.example.json) 和 `AppConfigSchema`。真实 KOOK 配置使用受 Git 忽略的 `config.local.json`，实际持久化和设置页由后续模块接入。
+
+| 接手任务 | 共享输入与输出 |
+| :--- | :--- |
+| T02 采集 | 产出 `MatchSnapshot`。赛前五排成员与赛后玩家使用同一套 `playerId`，时间轴通过单局 `participantId` 关联。 |
+| T03 评分 | 消费 `MatchSnapshot`，返回 `ScoredMatch`。时间以毫秒计，空字段表示缺失。计分权重的指标键由 T03 与 T07 对齐。 |
+| T04 账单 | 消费评分与当晚额度，产出 `ArbitrationRequest`、`VerdictCard` 与 `NightLedger`。 |
+| T05 通知 | 消费锁定后的 `VerdictCard` 或 `NightLedger`，用 `playerId` 查 KOOK 用户映射。 |
+| T06 界面 | 用 `AppConfigSchema` 校验配置，按 `ArbitrationRequest` 展示仲裁并返回 `ArbitrationDecision`。 |
+
+---
+
 ## 给协作者（以及你们的 Codex）的 30 秒上手口令
 
 让你的 Codex 接手开发时，可以直接发这段提示词：
