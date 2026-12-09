@@ -14,7 +14,7 @@
 | **[docs/PRD.md](./docs/PRD.md)** | **完整版 PRD v1.0**：业务流程、Input/Output、五路对位打分、坐标孤身脱节判定、4 条铁律、KOOK 直推、ACE 安全红线 |
 | **[docs/PRD_BRIEF.md](./docs/PRD_BRIEF.md)** | 群友确认简略版（Markdown 源稿） |
 | **[docs/峡谷红包局结算助手_PRD简略版_v1.0.pdf](./docs/峡谷红包局结算助手_PRD简略版_v1.0.pdf)** | 群友确认版 2 页 A4 PDF（适合直接发群） |
-| **[docs/TASKS.md](./docs/TASKS.md)** | **任务认领看板**：拆好 8 个模块化任务，支持 `T01` 完成后 4 个 Codex 并行零冲突开发 |
+| **[docs/TASKS.md](./docs/TASKS.md)** | **任务认领看板**：列出各模块及交互原型任务，支持 `T01` 完成后 4 个 Codex 并行零冲突开发 |
 | **[docs/STATUS.md](./docs/STATUS.md)** | **实时进度与交接日志**：每次推代码必须更新，避免重复造轮子 |
 
 ---
@@ -30,7 +30,7 @@ npm run build
 npm run tauri -- dev
 ```
 
-`npm run dev` 可以单独启动前端。当前窗口是工程启动页。各业务模块都从 [src/shared/index.ts](./src/shared/index.ts) 引入共享类型，使用 [mock-match.json](./src/shared/mock-match.json) 在无客户端的环境联调。配置校验及默认值见 [config.example.json](./config.example.json) 和 `AppConfigSchema`。真实 KOOK 配置使用受 Git 忽略的 `config.local.json`，实际持久化和设置页由后续模块接入。
+`npm run dev` 可以单独启动前端。当前窗口是可交互的模拟原型。确认今晚金额后选一局模拟赛况，即可体验仲裁、KOOK 结算卡和收队总账单。各业务模块都从 [src/shared/index.ts](./src/shared/index.ts) 引入共享类型，使用 [mock-match.json](./src/shared/mock-match.json) 在无客户端的环境联调。配置校验及默认值见 [config.example.json](./config.example.json) 和 `AppConfigSchema`。真实 KOOK 配置使用受 Git 忽略的 `config.local.json`，实际持久化和设置页由后续模块接入。
 
 | 接手任务 | 共享输入与输出 |
 | :--- | :--- |
