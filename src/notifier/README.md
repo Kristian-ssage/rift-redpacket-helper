@@ -31,3 +31,27 @@ const r2 = await notifier.notifyNightLedger(lockedLedger);
 
 已知边界：付款指令本身极多导致 content 超 8000 时 `finalize` 会抛错（不裁剪指令）；五排场景最多 5 条指令不受影响。
 T06 后续：注入 Tauri 原生 `fetch`/`clipboard`/`wait`，锁定账单后各调用一次 `notifyVerdict` / `notifyNightLedger`，复用同一实例做幂等。
+
+## T05B · 频道按钮投票 + 桌面兜底（T06 真正接线）
+
+`voting.ts` 导出 `createVotingSession(options, { fetch, timeoutMs? })`，纯逻辑 + 可注入 IO，**不建 WebSocket、不内置定时器、不宣称已实发**。输入为共享 `ArbitrationRequest`、游戏 `playerId → KOOK userId` 映射、当局 5 人、`channelId`、`nowMs`（截止 = `nowMs + 30s`）、唯一完整 `roundId`（建议 matchId）与 `botToken`（只进 `Authorization` 头）。
+
+```ts
+import { createVotingSession, createNotifier, VOTING_WINDOW_MS } from './index';
+const s = createVotingSession({ request, userIdsByPlayerId, players, channelId,
+  nowMs: Date.now(), roundId: matchId, botToken: kook.botToken }, { fetch: tauriFetch });
+await s.start();                          // 一局仅 1 次 POST message/create（待投票卡）
+s.handleEvent(parsedOfficialEvent, nowMs); // T06 原生 WebSocket 解析后的 s:0 事件
+s.noteDisconnected();                      // 原生连接掉线通知 → 允许房主桌面代点
+s.tick(nowMs);                             // T06 自计时（如每 1s），到点锁 useDefault
+s.submitHostDecision(decision);            // 仅 fallback 可用，decision 必须是合法 ArbitrationDecision
+await s.settle(lockedVerdictCard);         // 锁定后用同一 msg_id POST message/update 成最终卡（无按钮）
+```
+
+- **T06 负责**：官方网关的原生 WebSocket、解析 `s:0 / d.extra.type = message_btn_click`（body 的 `msg_id/user_id/value/target_id`）、Tauri `fetch`、自己的 30 秒计时与 `tick`、把 T04 的 `ArbitrationDecision` 变成锁定 `VerdictCard`。本模块校验原消息 ID、频道、按钮值、身份、唯一完整 ID 与截止，重复/迟到/当事人/旁人点击只返回短码不改结果。
+- **频道优先**：争议局排除当事人，其余 4 名各一次，首票锁定；「同意发包」4/4 提前通过，「本局免单」一票立即 `useDefault`；豁免局仅 MVP 可选候选人或跳过；超时 `useDefault`。按钮用官方 `action-group` + `click: return-val`（`cards.ts` 的 `buildVotingCardMessage`），最终卡仍是 `buildVerdictCardMessage`。
+- **兜底互斥**：`KOOK 连接断开 / 无合格映射 / create 明确失败或送达未知` 才进 `fallback`，沿用同一截止、不开第二轮；切兜底或锁定后频道点击一律忽略。房主代点按 `legalDecision` 校验。
+- **发布状态**：`state.publish` 为 `delivered | failed | unknown | unpublished`；`state.maySendFinalCard` 仅明确未发布时为 true，此时 T06 用已有 `createNotifier(config, { fetch, clipboard }).notifyVerdict(card)` 发最终卡。**`unknown` 绝不当未发布**：`settle` 返回 `skipped_create_unknown`，不另发频道结果，`state.finalPayload` / `state.localText` 保留本地结果。
+- **更新重试**：`message/update` 只带 `msg_id` + 最终卡 `content`；失败/未知时 `state.pendingUpdateMsgId` 保留同一 msg_id，调 `settle(card)` 或 `retryUpdate()` 安全重试，成功后再调返回 `already_updated`。create 与 update 都用 `redirect: 'error'`、官方 URL、`Bot` auth，结果只出短码，不含 Token 与请求/响应原文。
+
+验证：`npm test`（`voting.test.ts` 另有双场景通过/拒绝/超时、错频道错消息、当事人、重复、兜底互斥、原卡更新、送达未知等用例）、`npm run build`。本次全为离线模拟传输，未访问真实 KOOK。

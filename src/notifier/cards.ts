@@ -2,6 +2,7 @@
 import type { AppConfig, MatchPlayerRef, NightLedger, VerdictCard, VerdictKind } from '../shared';
 
 export const KOOK_MESSAGE_CREATE_URL = 'https://www.kookapp.cn/api/v3/message/create';
+export const KOOK_MESSAGE_UPDATE_URL = 'https://www.kookapp.cn/api/v3/message/update';
 export const KOOK_CARD_MESSAGE_TYPE = 10;
 export const KOOK_CONTENT_MAX = 8000;
 export const KOOK_HEADER_MAX = 100;
@@ -15,10 +16,23 @@ export interface KookText {
   type: 'plain-text' | 'kmarkdown';
   content: string;
 }
+/** 官方 return-val 按钮：点击后推送 message_btn_click 事件，value 原样回传。 */
+export interface KookButton {
+  type: 'button';
+  theme: KookCardTheme;
+  click: 'return-val';
+  value: string;
+  text: KookText;
+}
+export interface KookActionGroup {
+  type: 'action-group';
+  elements: KookButton[];
+}
 export type KookModule =
   | { type: 'header'; text: KookText }
   | { type: 'section'; text: KookText }
-  | { type: 'divider' };
+  | { type: 'divider' }
+  | KookActionGroup;
 export interface KookCard {
   type: 'card';
   theme?: KookCardTheme;
@@ -212,4 +226,51 @@ export function buildNightLedgerCardMessage(ledger: NightLedger): KookCardMessag
     },
   ];
   return finalize({ theme: 'secondary', color: NIGHT_LEDGER_COLOR }, drafts);
+}
+
+/** 官方 action-group 每组最多 4 个按钮。 */
+export const KOOK_BUTTONS_PER_GROUP = 4;
+export interface VotingCardButton {
+  /** 唯一完整的 return-val 值，由投票会话生成并校验。 */
+  value: string;
+  label: string;
+  theme?: KookCardTheme;
+}
+export interface VotingCardSpec {
+  title: string;
+  lines: string[];
+  buttons: VotingCardButton[];
+  theme?: KookCardTheme;
+}
+
+/**
+ * T05B 待投票卡：在 T05 同一套 KookCardMessage 结构上增加 action-group。
+ * 纯构造，不读配置、不发请求；最终卡仍用 buildVerdictCardMessage（无按钮）。
+ */
+export function buildVotingCardMessage(spec: VotingCardSpec): KookCardMessage {
+  const modules: KookModule[] = [
+    { type: 'header', text: { type: 'plain-text', content: truncate(spec.title, KOOK_HEADER_MAX) } },
+    ...spec.lines.map((line): KookModule => ({
+      type: 'section',
+      text: { type: 'plain-text', content: truncate(line, 1000) },
+    })),
+  ];
+  for (let i = 0; i < spec.buttons.length; i += KOOK_BUTTONS_PER_GROUP) {
+    modules.push({
+      type: 'action-group',
+      elements: spec.buttons.slice(i, i + KOOK_BUTTONS_PER_GROUP).map((button) => ({
+        type: 'button',
+        theme: button.theme ?? 'primary',
+        click: 'return-val',
+        value: button.value,
+        text: { type: 'plain-text', content: truncate(button.label, 40) },
+      })),
+    });
+  }
+  if (modules.length > KOOK_MODULES_MAX) throw new Error('KOOK 卡片模块超过 50 个上限');
+  const message: KookCardMessage = [{ type: 'card', theme: spec.theme ?? 'info', size: 'lg', modules }];
+  if (JSON.stringify(message).length > KOOK_CONTENT_MAX) {
+    throw new Error('KOOK 卡片 content 超过 8000 字符上限');
+  }
+  return message;
 }
