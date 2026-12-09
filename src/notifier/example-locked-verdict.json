@@ -1,0 +1,25 @@
+{
+  "matchId": "example-locked-01",
+  "kind": "atonement",
+  "won": false,
+  "title": "战犯赎罪局 · 最终判决书",
+  "summary": "4/4 全票通过，战犯发 5 元（4 个包）拼手气。",
+  "highlights": [
+    { "timestampMs": 1980000, "description": "33:00 按优先级铁律仅处理突破口，不连环批斗" }
+  ],
+  "exemptedPlayer": null,
+  "payments": [
+    {
+      "payer": { "playerId": "p-ad", "displayName": "演示AD" },
+      "eligibleRecipients": [
+        { "playerId": "p-top", "displayName": "演示上单" },
+        { "playerId": "p-jungle", "displayName": "演示打野" },
+        { "playerId": "p-mid", "displayName": "演示中单" },
+        { "playerId": "p-support", "displayName": "演示辅助" }
+      ],
+      "amountYuan": 5,
+      "packetCount": 4
+    }
+  ],
+  "totalPoolYuan": 5
+}
