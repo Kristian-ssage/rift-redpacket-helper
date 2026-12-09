@@ -111,7 +111,7 @@ export function StartupPanel({ config, onConfirm }: Props) {
             <ol className="steplist">
               <li>确认今晚金额</li>
               <li>选择一局模拟赛况</li>
-              <li>30 秒仲裁 / 直接锁定</li>
+              <li>5 分钟仲裁 / 直接锁定</li>
               <li>最终卡与收队总账单</li>
             </ol>
           </section>
@@ -121,7 +121,7 @@ export function StartupPanel({ config, onConfirm }: Props) {
               <li>固定整数档位，统一拼手气</li>
               <li>缺收款 / 付款任一侧即归零</li>
               <li>豁免直接缩奖池，其余人不补差价</li>
-              <li>表决场景 30 秒超时一律 0 元</li>
+              <li>表决场景 5 分钟超时一律 0 元</li>
             </ul>
           </section>
           <section className="infoblock infoblock--note">
@@ -133,7 +133,7 @@ export function StartupPanel({ config, onConfirm }: Props) {
 
       <footer className="startup__foot">
         <span>桌面端 · 仅房主一人开启</span>
-        <span>30 秒仲裁条为赛后普通桌面窗口，非游戏内 Overlay</span>
+        <span>5 分钟仲裁条为赛后普通桌面窗口，非游戏内 Overlay</span>
       </footer>
     </div>
   );

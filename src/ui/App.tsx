@@ -36,8 +36,8 @@ function finalizeRound(prev: DemoRound, decision: ArbitrationDecision, timeout: 
   });
   const note = timeout
     ? prev.request?.kind === 'exemption'
-      ? '30 秒超时：未指定豁免人，按不豁免锁定。'
-      : '30 秒超时：未获 4/4 全票，按 0 元免单锁定。'
+      ? '5 分钟超时：未指定豁免人，按不豁免锁定。'
+      : '5 分钟超时：未获 4/4 全票，按 0 元免单锁定。'
     : decision.kind === 'exemptPlayer'
       ? 'MVP 豁免牌已使用，奖池直接扣减，其余付款人不补差价。'
       : decision.kind === 'unanimousApproval'
@@ -57,7 +57,7 @@ export function App() {
   const [receipts, setReceipts] = useState<Record<string, number | null>>({});
   const [copyNote, setCopyNote] = useState('');
 
-  // 30 秒倒计时：只作用于尚未锁定的仲裁局，超时按共享规则自动出卡；本局额度与配置已在开局时锁定。
+  // 5 分钟倒计时：只作用于尚未锁定的仲裁局，超时按共享规则自动出卡；本局额度与配置已在开局时锁定。
   useEffect(() => {
     if (!round || round.card || round.deadline === null) return;
     const deadline = round.deadline;
@@ -107,8 +107,8 @@ export function App() {
       lockedConfig,
       request: needsArbitration ? request : null,
       card: null,
-      secondsLeft: needsArbitration ? 30 : 0,
-      deadline: needsArbitration ? Date.now() + 30_000 : null,
+      secondsLeft: needsArbitration ? 300 : 0,
+      deadline: needsArbitration ? Date.now() + 300_000 : null,
       note: request && !needsArbitration ? 'MVP 豁免权已关闭，跳过仲裁，按默认账单锁定。' : '',
     };
     setRound(needsArbitration ? base : finalizeRound(base, { kind: 'useDefault' }, false));
@@ -223,7 +223,7 @@ export function App() {
             <ol>
               <li className="is-done">确认今晚金额</li>
               <li className={round ? 'is-active' : ''}>选择模拟赛况</li>
-              <li className={round && !round.card && round.request ? 'is-active' : ''}>30 秒仲裁</li>
+              <li className={round && !round.card && round.request ? 'is-active' : ''}>5 分钟仲裁</li>
               <li className={selectedCard ? 'is-active' : ''}>锁定最终卡</li>
               <li className={tab === 'ledger' ? 'is-active' : ''}>收队总账单</li>
             </ol>

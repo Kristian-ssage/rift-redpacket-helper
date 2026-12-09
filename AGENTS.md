@@ -70,7 +70,7 @@ git pull --rebase origin main
 | `T03` | 五路对位评分 + 100 分归一化 + 孤身脱节坐标判定 | `src/scoring/` | T01 后可并行（用 Mock/样本 JSON 测） |
 | `T04` | 账单规则状态机 + 4 铁律 + 3 连跪熔断 + 当晚总账单 | `src/billing/` | T01 后可并行（纯逻辑 + 单测） |
 | `T05` | KOOK 官方 Bot CardMessage 推送 + 剪贴板保底 | `src/notifier/` | T01 后可并行 |
-| `T06` | 桌面端 UI（启动定额、配置页、30 秒悬浮条、收队总账单） | `src/ui/` | T01~T05 核心接口稳定后集成 |
+| `T06` | 桌面端 UI（启动定额、配置页、5 分钟悬浮条、收队总账单） | `src/ui/` | T01~T05 核心接口稳定后集成 |
 | `T07` | 首局国服真机联调 + 前 10 场五路权重校准脚本 | `scripts/calibrate/`, `fixtures/` | 首局 JSON 落盘后执行 |
 
 ---
@@ -79,7 +79,7 @@ git pull --rebase origin main
 
 本工具面向《英雄联盟》国服，任何提交违反以下任意一条将被直接拒绝合入：
 - ❌ **严禁**触碰对局主进程 `League of Legends.exe`（严禁 `OpenProcess`、`ReadProcessMemory`、`WriteProcessMemory`、DLL 注入、API Hook）。
-- ❌ **严禁**绘制任何游戏内 Overlay（如 DirectX Hook）；30 秒仲裁悬浮条仅在游戏结束退回大厅后以普通桌面窗口弹出。
+- ❌ **严禁**绘制任何游戏内 Overlay（如 DirectX Hook）；5 分钟仲裁悬浮条仅在游戏结束退回大厅后以普通桌面窗口弹出。
 - ❌ **严禁**任何 LCU 写入/自动化操作接口（如自动接受、自动 BP、改符文、自动发局内聊天）；本工具必须 **100% 纯只读（GET）**。
 - ❌ **严禁**对局进行中（In-Game）轮询 Live Client Data 接口，禁止高频并发刷 SGP/LCU 接口。
 - ❌ **严禁** Hook 微信内存或进程发消息（仅允许 KOOK 官方 API `POST /api/v3/message/create` 与系统剪贴板复制）。

@@ -16,6 +16,12 @@
 
 ## 交接日志（按时间倒序，最新写在最上面）
 
+### [2026-12-09 18:00] Sal / Antigravity — 调整投票与仲裁窗口为 5 分钟
+- **完成内容**：将 KOOK 频道按钮投票与桌面端仲裁倒计时窗口统一从 `30 秒` 调整为 `5 分钟`（`VOTING_WINDOW_MS = 300_000`），桌面端倒计时显示同步改为 `MM:SS`（`05:00` 起）与进度条上限 `300`，并同步更新 PRD、简略版 PDF、任务看板和协作规范。
+- **变更文件**：`src/notifier/voting.ts`、`src/notifier/voting.test.ts`、`src/notifier/README.md`、`src/ui/App.tsx`、`src/ui/components/VerdictDesk.tsx`、`src/ui/components/StartupPanel.tsx`、`src/ui/mock/adapter.ts`、`docs/PRD.md`、`docs/PRD_BRIEF.md`、`docs/峡谷红包局结算助手_PRD简略版_v1.0.pdf`、`docs/TASKS.md`、`AGENTS.md`、`README.md`。
+- **验证结果**：`npm test` 33/33 全部通过，`npm run build` 前端构建通过，Chromium 投票预览冒烟验证通过。
+- **建议下一棒接手**：继续推进 `T02`（国服采集）、`T03`（评分与孤身脱节判定）、`T04`（账单规则状态机）或 `T06`（正式桌面接线），涉及仲裁超时均以 **5 分钟（`300_000 ms`）** 为准。
+
 ### [2026-12-09 17:55] Sal / Codex — 完成 `T05B`：KOOK 频道投票与房主兜底
 - **完成内容**：频道按钮、投票资格、每人一票、30 秒锁定及原卡更新。频道投票不可用时，房主可在原截止时间内代点。晚到回执和迟到点击无法重开投票或改动锁定结果。
 - **变更位置**：[`src/notifier/voting.ts`](../src/notifier/voting.ts)、[`src/notifier/cards.ts`](../src/notifier/cards.ts)、[`docs/PRD.md`](./PRD.md)。实现提交 [86c3afb](https://github.com/yangrenjie728/rift-redpacket-helper/commit/86c3afbfaf6e07691c55cedc59226110797a8283)。

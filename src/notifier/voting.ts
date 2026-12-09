@@ -4,7 +4,7 @@
  * - 频道优先：一局只发 1 次 message/create 待投票卡；锁定后用同一 msg_id 走
  *   message/update 改成 T05 的最终卡（无按钮），不另发频道结果。
  * - 频道不可用（连接断开 / 无合格映射 / create 明确失败或送达未知）才允许房主代点，
- *   沿用同一局的 30 秒截止，不开第二轮；切兜底后频道按钮点击一律忽略。
+ *   沿用同一局的 5 分钟截止，不开第二轮；切兜底后频道按钮点击一律忽略。
  * - 实时 WebSocket 由 T06 原生接入：handleEvent 只接收已解析的官方事件，
  *   noteDisconnected 只接收掉线通知；本模块不创建连接、不内置定时器、不宣称已实发。
  * - 身份 / 频道 / 原消息 ID / 按钮值 / 截止全部校验，结果只输出短码，
@@ -34,7 +34,7 @@ import {
 import type { FetchLike, FetchResponseLike } from './notifier';
 import { verdictToPlainText } from './text';
 
-export const VOTING_WINDOW_MS = 30_000;
+export const VOTING_WINDOW_MS = 300_000;
 export const KOOK_BUTTON_CLICK_EVENT_TYPE = 'message_btn_click';
 const DEFAULT_TIMEOUT_MS = 8_000;
 const NUMERIC_ID = /^\d+$/;
@@ -235,11 +235,11 @@ export function createVotingSession(
   };
 
   if (request.kind === 'unanimousVote') {
-    title = request.verdict === 'atonement' ? '战犯公审 · 30 秒投票' : '功过相抵 · 30 秒投票';
+    title = request.verdict === 'atonement' ? '战犯公审 · 5 分钟投票' : '功过相抵 · 5 分钟投票';
     theme = 'warning';
     const others = players.filter((p) => p.playerId !== request.subject.playerId);
     lines.push(`${request.subject.displayName} 是当事人，其他 4 人各投一票，投完不能改。`);
-    lines.push('4 人都同意才发包。有人点免单，或者 30 秒内没凑齐 4 票，这把就不用发。');
+    lines.push('4 人都同意才发包。有人点免单，或者 5 分钟内没凑齐 4 票，这把就不用发。');
     for (const player of others) {
       const kookUserId = mappedId(player.playerId);
       if (!kookUserId) { setupError = 'mapping_invalid'; continue; }
@@ -251,11 +251,11 @@ export function createVotingSession(
     buttons.push(addButton('approve', '同意发包', { kind: 'approve' }, 'primary'));
     buttons.push(addButton('reject', '本局免单', { kind: 'reject' }, 'danger'));
   } else {
-    title = '带飞局 · 30 秒 MVP 豁免';
+    title = '带飞局 · 5 分钟 MVP 豁免';
     theme = 'info';
     const mvp = byId.get(request.mvp.playerId);
     const kookUserId = mvp ? mappedId(mvp.playerId) : null;
-    lines.push(`MVP ${request.mvp.displayName} 可以选 1 名队友免发，也可以跳过。30 秒没选就照常结算。`);
+    lines.push(`MVP ${request.mvp.displayName} 可以选 1 名队友免发，也可以跳过。5 分钟没选就照常结算。`);
     if (!mvp || !kookUserId) setupError = 'mapping_invalid';
     else voters.push({ playerId: mvp.playerId, kookUserId, displayName: mvp.displayName });
     for (const candidate of request.candidates) {

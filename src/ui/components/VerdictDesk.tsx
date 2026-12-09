@@ -52,7 +52,7 @@ export function VerdictDesk({ config, round, rounds, selectedIndex, onStart, onD
         <div>
           <p className="eyebrow">POST-MATCH REFEREE DESK</p>
           <h2 id="desk-title">赛后裁判台</h2>
-          <p className="desk__lead">选择一局模拟赛况 → 30 秒仲裁或跳过 → 锁定唯一最终卡。</p>
+          <p className="desk__lead">选择一局模拟赛况 → 5 分钟仲裁或跳过 → 锁定唯一最终卡。</p>
         </div>
         <div className="desk__stats">
           <div><span>已锁定局数</span><strong className="mono">{String(rounds.length).padStart(2, '0')}</strong></div>
@@ -78,7 +78,7 @@ export function VerdictDesk({ config, round, rounds, selectedIndex, onStart, onD
             </button>
           ))}
         </div>
-        {arbitrating && <p className="scenariopicker__hint">本局仲裁未结束（或等待 30 秒超时），额度与配置已锁定，结束后才能选择下一局。</p>}
+        {arbitrating && <p className="scenariopicker__hint">本局仲裁未结束（或等待 5 分钟超时），额度与配置已锁定，结束后才能选择下一局。</p>}
       </fieldset>
 
       <div className="desk__cols">
@@ -118,15 +118,17 @@ export function VerdictDesk({ config, round, rounds, selectedIndex, onStart, onD
 
         <section className="card arbpanel" aria-labelledby="arb-title">
           <div className="card__head">
-            <h3 id="arb-title">30 秒仲裁台</h3>
+            <h3 id="arb-title">5 分钟仲裁台</h3>
             <span className="mono" role="timer" aria-label={`剩余 ${round?.secondsLeft ?? 0} 秒`}>
-              {arbitrating ? `00:${String(round?.secondsLeft ?? 0).padStart(2, '0')}` : '00:00'}
+              {arbitrating
+                ? `${String(Math.floor((round?.secondsLeft ?? 0) / 60)).padStart(2, '0')}:${String((round?.secondsLeft ?? 0) % 60).padStart(2, '0')}`
+                : '00:00'}
             </span>
           </div>
           {arbitrating && (
             <progress
               className="timerbar"
-              max={30}
+              max={300}
               value={round?.secondsLeft ?? 0}
               aria-label="仲裁剩余时间"
             />
@@ -134,7 +136,7 @@ export function VerdictDesk({ config, round, rounds, selectedIndex, onStart, onD
 
           {request?.kind === 'exemption' && (
             <form className="arbform" onSubmit={submitExemption}>
-              <p className="arbform__lead">MVP <strong>@{request.mvp.displayName}</strong> 持有 1 张豁免牌，30 秒内可免除 1 名付款队友。</p>
+              <p className="arbform__lead">MVP <strong>@{request.mvp.displayName}</strong> 持有 1 张豁免牌，5 分钟内可免除 1 名付款队友。</p>
               <fieldset className="fieldset fieldset--compact">
                 <legend>指定豁免人</legend>
                 {request.candidates.map((candidate) => (
@@ -167,7 +169,7 @@ export function VerdictDesk({ config, round, rounds, selectedIndex, onStart, onD
                 <button type="button" className="btn btn--gold btn--small" onClick={() => onDecision({ kind: 'unanimousApproval' })}>4/4 全票通过</button>
                 <button type="button" className="btn btn--ghost btn--small" onClick={() => onDecision({ kind: 'useDefault' })}>维持默认</button>
               </div>
-              <p className="arbform__note">每局最多 1 次表决；30 秒未全票通过一律 0 元免单。</p>
+              <p className="arbform__note">每局最多 1 次表决；5 分钟未全票通过一律 0 元免单。</p>
             </div>
           )}
 
@@ -179,7 +181,7 @@ export function VerdictDesk({ config, round, rounds, selectedIndex, onStart, onD
             </div>
           )}
 
-          {!round && <p className="card__empty">常规局直接锁定；豁免局与争议局在此弹出 30 秒仲裁条（赛后普通桌面窗口，非游戏内 Overlay）。</p>}
+          {!round && <p className="card__empty">常规局直接锁定；豁免局与争议局在此弹出 5 分钟仲裁条（赛后普通桌面窗口，非游戏内 Overlay）。</p>}
         </section>
       </div>
 

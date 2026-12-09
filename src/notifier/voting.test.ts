@@ -252,7 +252,8 @@ test('未配置合格映射：不开第二轮、仅 fallback 可房主代点、�
   assert.equal(started.reason, 'mapping_invalid');
   assert.equal(started.state.publish, 'unpublished');
   assert.equal(started.state.maySendFinalCard, true);
-  assert.equal(started.state.deadlineMs, DEADLINE, '沿用同一局 30 秒截止');
+  assert.equal(VOTING_WINDOW_MS, 5 * 60 * 1000, '默认投票窗口为 5 分钟');
+  assert.equal(started.state.deadlineMs, DEADLINE, '沿用同一局 5 分钟截止');
   assert.equal(createCalls(f).length, 0);
   assert.equal((await s.start()).status, 'already_started', '不开第二轮');
   assert.equal(s.handleEvent(click('anything', '900001'), NOW).reason, 'ignored_not_channel', '兜底互斥');

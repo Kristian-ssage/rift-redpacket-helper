@@ -99,7 +99,7 @@ export const SCENARIOS: DemoScenario[] = [
     id: 'carry',
     label: '双核带飞',
     caption: '赢 · 收款组 >115 与付款组 <85 同时成立',
-    flow: '豁免局 · 30 秒仲裁',
+    flow: '豁免局 · 5 分钟仲裁',
     kind: 'carry',
     won: true,
     scores: [78, 128, 121, 111, 62],
@@ -317,7 +317,7 @@ export function buildVerdictCard(scenario0: DemoScenario, options: CardBuildOpti
       : tierZero
         ? '当前微躺档与突破口档均为 0 元，本局无红包指令。'
         : timeout
-          ? '30 秒超时未指定豁免人，按不豁免锁定，付款组照档位发包。'
+          ? '5 分钟超时未指定豁免人，按不豁免锁定，付款组照档位发包。'
           : `收款组限抢，付款组按 ${amounts.lightYuan} 元 / ${amounts.heavyYuan} 元两档发包；未使用豁免牌。`;
   } else if (voteKind) {
     const approved = decision.kind === 'unanimousApproval';
@@ -330,7 +330,7 @@ export function buildVerdictCard(scenario0: DemoScenario, options: CardBuildOpti
           ? `4/4 全票通过，其余 4 人各 ${amounts.consolationPerPlayerYuan} 元安慰包。`
           : '4/4 全票通过，但安慰包当前额度为 0 元，本局无红包指令。'
       : timeout
-        ? '30 秒倒计时结束未获 4/4 全票，按 0 元免单锁定。'
+        ? '5 分钟倒计时结束未获 4/4 全票，按 0 元免单锁定。'
         : '维持默认：0 元，不发不罚，每局最多 1 次表决。';
   } else {
     summary = '缺收款或付款任一侧，按「缺一侧即归零」判定全员 0 元免单，直接下一把。';
