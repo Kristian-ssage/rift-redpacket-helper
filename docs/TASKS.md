@@ -15,7 +15,7 @@
 | Task ID | 任务名称 | 归属目录 | 前置依赖 | 状态 | 认领人 | 分支 / Commit | 核心验收标准 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **T00** | PRD 定稿（含 PDF）+ 多 Codex 协作规范搭建 | `docs/`, `AGENTS.md`, `README.md` | 无 | `DONE` | Sal / Antigravity | `main` | 完成 `PRD.md`、`PRD_BRIEF.md`、2 页 PDF、`AGENTS.md`、`TASKS.md`、`STATUS.md` |
-| **T01** | 工程脚手架 + 共享数据契约 & 配置 Schema | 根目录, `src/shared/` | T00 | `IN_PROGRESS` | Sal / Codex | `feat/T01-shared-foundation` · 2026-12-09 16:43 | 初始化 Tauri 2 + Rust + 前端（或商定技术栈）；定义 `MatchSnapshot`、`TimelineData`、`PlayerScore`、`VerdictCard`、`NightLedger`、`AppConfig`（含启动默认低金额 2/5/5/1 元）与 1 份完整 Mock JSON 样本 |
+| **T01** | 工程脚手架 + 共享数据契约 & 配置 Schema | 根目录, `src/shared/` | T00 | `DONE` | Sal / Codex | [afd55a0](https://github.com/yangrenjie728/rift-redpacket-helper/commit/afd55a088422d101f67c442450b60c795b8e57d8) · 2026-12-09 16:47 | 初始化 Tauri 2 + Rust + 前端（或商定技术栈）；定义 `MatchSnapshot`、`TimelineData`、`PlayerScore`、`VerdictCard`、`NightLedger`、`AppConfig`（含启动默认低金额 2/5/5/1 元）与 1 份完整 Mock JSON 样本。产出：[`src/shared/`](../src/shared/)、[`src-tauri/`](../src-tauri/)。 |
 | **T02** | 国服 LCU / SGP 纯只读首局探针与采集器 | `src/lcu/` | T01 | `TODO` | - | - | 仅只读连 `LeagueClientUx.exe`；大厅缓存 5 人 PUUID；监听 `EndOfGame` 过滤非五排/大乱斗/<5 分钟重开/AFK；拉取详情+时间轴（LCU→SGP 降级，重试 3 次）并落盘 JSON；通过 ACE 安全红线自检 |
 | **T03** | 五路对位评分引擎 + 100 分归一化 + 孤身脱节坐标判定 | `src/scoring/` | T01 | `TODO` | - | - | 实现上/野/中/AD/辅对位打分与均值 100 归一化；识别五杀/落后抢龙免死金牌；基于时间轴 `(x, y)` 坐标插值实现 25 分钟后“周围 0 队友”孤身脱节阵亡判定；覆盖正面团灭不误伤等边界单测 |
 | **T04** | 账单规则状态机 + 4 条铁律 + 3 连跪熔断 + 当晚总账单 | `src/billing/` | T01 | `TODO` | - | - | 严格实现 5 类局势定性、4 条死规则（两档固定金额、缺一侧归零、豁免缩奖池、30 秒超时归 0）、MVP 豁免权、每局最多 1 次表决优先级、3 连跪熔断及当晚总账单（最大赢家/头号慈善家）汇总 + 全边界单测 |

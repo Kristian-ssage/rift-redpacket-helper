@@ -5,16 +5,23 @@
 ---
 
 ## 当前全局状态总览
-- **当前阶段**：需求与协作规范已定稿，等待认领 `T01`（项目脚手架与共享契约）
+- **当前阶段**：`T01` 工程底座完成，`T02`～`T05` 可按看板分别认领
 - **最新可用文档**：
   - 完整版 PRD：[docs/PRD.md](./PRD.md)
   - 群友确认版 PRD（Markdown）：[docs/PRD_BRIEF.md](./PRD_BRIEF.md)
   - 群友确认版 PRD（2 页 PDF）：[docs/峡谷红包局结算助手_PRD简略版_v1.0.pdf](./峡谷红包局结算助手_PRD简略版_v1.0.pdf)
-- **当前阻塞项**：无（群友同步确认规则的同时，技术底座 `T01` 可直接启动）
+- **当前阻塞项**：`T02`～`T05` 开发无前置阻塞，真实国服字段和 Windows 运行留待真机验证。
 
 ---
 
 ## 交接日志（按时间倒序，最新写在最上面）
+
+### [2026-12-09 16:47] Sal / Codex — 完成 `T01`：桌面工程脚手架与共享契约
+- **完成内容**：Tauri 2 + Rust + React + TypeScript，锁定前端与 Rust 依赖。定义对局、时间轴、评分、仲裁、最终卡和当晚账单的共享类型，校验启动默认金额 2 / 5 / 5 / 1 元与三个开关，提供一场双方各五路的纯模拟对局。
+- **变更位置**：[`src/shared/`](../src/shared/)、[`src-tauri/`](../src-tauri/)、[`config.example.json`](../config.example.json)、[`README.md`](../README.md)。实现提交 [afd55a0](https://github.com/yangrenjie728/rift-redpacket-helper/commit/afd55a088422d101f67c442450b60c795b8e57d8)。
+- **验证结果**：`npm test` 3 项通过，`npm run build` 通过，macOS arm64 执行 `npm run tauri -- build --debug --no-bundle -- --locked` 成功。
+- **待联调**：当前应用进入工程启动页。Windows 真机、真实五排字段和 KOOK 通道尚待对应模块测试。模拟时间轴仅覆盖样例事件，不能用于验证国服采样频率或位置精度。当晚账单结构区分应发与实际抢包到账，缺少实际到账数据时无法据此排出真实赢家。
+- **下一步**：各自认领 `T02`（采集）、`T03`（评分）、`T04`（账单）或 `T05`（KOOK 推送），共享输入输出见 [README](../README.md#本地开发)。
 
 ### [2026-12-07 17:23] Sal / Antigravity — 完成 `T00`：PRD 定稿与多人 Codex 协作体系搭建
 - **完成内容**：
