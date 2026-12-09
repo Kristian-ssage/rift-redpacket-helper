@@ -1,0 +1,345 @@
+import type {
+  AppConfig,
+  ArbitrationDecision,
+  ArbitrationRequest,
+  MatchPlayerRef,
+  PlayerScore,
+  RedPacketInstruction,
+  ScoredMatch,
+  VerdictCard,
+  VerdictKind,
+} from '../shared';
+
+export const ARBITRATION_TIMEOUT_MS = 300_000;
+
+export interface EvaluateMatchInput {
+  matchId: string;
+  won: boolean;
+  scored: ScoredMatch;
+  config: Pick<AppConfig, 'amounts' | 'features'>;
+  /** 本局开始前当晚已连续输掉的局数（例如前 2 局连输，本局再输即触发 3 连跪熔断）。 */
+  consecutiveLossesBefore: number;
+  nowMs?: number;
+}
+
+export interface BillingDraft {
+  matchId: string;
+  won: boolean;
+  kind: VerdictKind;
+  scored: ScoredMatch;
+  config: Pick<AppConfig, 'amounts' | 'features'>;
+  request: ArbitrationRequest | null;
+  deadlineMs: number | null;
+  /** 常规局 / 熔断局 / 豁免开关关闭时跳过仲裁，直接产出的唯一最终卡。 */
+  lockedCard: VerdictCard | null;
+  nextConsecutiveLosses: number;
+  /** 仅用于内部构造最终卡：败局公审或功过相抵的当事人。 */
+  subject: MatchPlayerRef | null;
+}
+
+export interface ResolveArbitrationOptions {
+  nowMs?: number;
+  timedOut?: boolean;
+}
+
+const VERDICT_TITLES: Record<VerdictKind, string> = {
+  peaceful: '全员 Diff · 免单局',
+  carry: '带飞局 · 结算判决',
+  atonement: '战犯赎罪局',
+  offset: '功过相抵局',
+  effort: '尽力局 · 免单',
+  fuse: '连跪熔断 · 和平发育',
+  manual: '手动裁定',
+};
+
+function toRef(player: PlayerScore): MatchPlayerRef {
+  return { playerId: player.playerId, displayName: player.displayName };
+}
+
+function isImmune(player: PlayerScore, features: AppConfig['features']): boolean {
+  return features.highlightImmunity && player.hasImmunity;
+}
+
+function computeCarryPayments(
+  scores: PlayerScore[],
+  config: Pick<AppConfig, 'amounts' | 'features'>,
+  exemptPlayerId: string | null,
+): RedPacketInstruction[] {
+  const recipients = scores.filter((p) => p.normalizedScore > 115).map(toRef);
+  const payers = scores.filter(
+    (p) =>
+      p.normalizedScore < 85 &&
+      !isImmune(p, config.features) &&
+      p.playerId !== exemptPlayerId,
+  );
+  if (recipients.length === 0 || payers.length === 0) return [];
+  return payers
+    .map((payer) => ({
+      payer: toRef(payer),
+      eligibleRecipients: recipients,
+      amountYuan:
+        payer.normalizedScore < 70
+          ? config.amounts.heavyYuan
+          : config.amounts.lightYuan,
+      packetCount: recipients.length,
+    }))
+    .filter((item) => item.amountYuan > 0);
+}
+
+function buildFinalCard(
+  draft: BillingDraft,
+  decision: ArbitrationDecision,
+  timedOut: boolean,
+): VerdictCard {
+  const { matchId, won, kind, scored, config, request, subject } = draft;
+  const players = scored.scores.map(toRef);
+  let payments: RedPacketInstruction[] = [];
+  let exemptedPlayer: MatchPlayerRef | null = null;
+  let summary: string;
+
+  if (kind === 'fuse') {
+    summary = '连跪熔断生效，本局免单；复盘与名场面照常推送，赢下任意一局后自动恢复。';
+  } else if (kind === 'peaceful') {
+    summary = '胜局且缺收款或付款任一侧（或全员安全区/免死），按「缺一侧即归零」判定全员 0 元免单。';
+  } else if (kind === 'effort') {
+    summary = '败局无 <70 分突破口也无终局孤身脱节争议，全员 0 元免单，直接下一把。';
+  } else if (kind === 'carry') {
+    if (
+      !timedOut &&
+      config.features.mvpExemption &&
+      decision.kind === 'exemptPlayer' &&
+      request?.kind === 'exemption'
+    ) {
+      const target = request.candidates.find((c) => c.playerId === decision.playerId) ?? null;
+      if (target) exemptedPlayer = target;
+    }
+    payments = computeCarryPayments(scored.scores, config, exemptedPlayer?.playerId ?? null);
+    if (exemptedPlayer) {
+      summary =
+        payments.length === 0
+          ? `MVP ${request?.kind === 'exemption' ? request.mvp.displayName : ''} 使用豁免牌免除 ${exemptedPlayer.displayName}，剩余无人付款，本局转全员 0 元免单。`
+          : `MVP ${request?.kind === 'exemption' ? request.mvp.displayName : ''} 使用豁免牌免除 ${exemptedPlayer.displayName}，奖池直接减少对应金额，其余付款人不补差价。`;
+    } else if (payments.length === 0) {
+      summary = '当前微躺与突破口档位均为 0 元，本局无红包指令。';
+    } else if (timedOut) {
+      summary = '5 分钟仲裁超时未指定豁免人，按不豁免锁定，付款组照固定档位发包。';
+    } else if (!config.features.mvpExemption) {
+      summary = `MVP 豁免权已关闭，付款组按 ${config.amounts.lightYuan} 元 / ${config.amounts.heavyYuan} 元两档发包。`;
+    } else {
+      summary = `未使用豁免牌，付款组按 ${config.amounts.lightYuan} 元 / ${config.amounts.heavyYuan} 元两档发包，限收款组抢。`;
+    }
+  } else if (kind === 'atonement' || kind === 'offset') {
+    const approved = !timedOut && decision.kind === 'unanimousApproval';
+    if (approved && subject) {
+      const others = players.filter((p) => p.playerId !== subject.playerId);
+      if (kind === 'atonement') {
+        if (config.amounts.atonementYuan > 0 && others.length > 0) {
+          payments = [
+            {
+              payer: subject,
+              eligibleRecipients: others,
+              amountYuan: config.amounts.atonementYuan,
+              packetCount: others.length,
+            },
+          ];
+        }
+        summary =
+          payments.length > 0
+            ? `其余 ${others.length} 人 4/4 全票通过，战犯 ${subject.displayName} 发 ${config.amounts.atonementYuan} 元（${others.length} 个包）拼手气。`
+            : '4/4 全票通过，但战犯赎罪包当前额度为 0 元，本局无红包指令。';
+      } else {
+        if (config.amounts.consolationPerPlayerYuan > 0) {
+          payments = others.map((other) => ({
+            payer: other,
+            eligibleRecipients: [subject],
+            amountYuan: config.amounts.consolationPerPlayerYuan,
+            packetCount: 1,
+          }));
+        }
+        summary =
+          payments.length > 0
+            ? `4/4 全票通过，其余 ${others.length} 人每人发 ${config.amounts.consolationPerPlayerYuan} 元安慰包（共 ${config.amounts.consolationPerPlayerYuan * others.length} 元）给 ${subject.displayName}。`
+            : '4/4 全票通过，但安慰包当前额度为 0 元，本局无红包指令。';
+      }
+    } else {
+      summary = timedOut
+        ? '5 分钟倒计时结束未获 4/4 全票，按铁律 0 元免单锁定。'
+        : '表决未全票通过（维持默认），本局 0 元免单，每局最多 1 次表决。';
+    }
+  } else {
+    summary = '本局进入手动裁定，默认 0 元免单。';
+  }
+
+  const totalPoolYuan = payments.reduce((sum, item) => sum + item.amountYuan, 0);
+
+  return {
+    matchId,
+    kind,
+    won,
+    title: VERDICT_TITLES[kind],
+    summary,
+    highlights: scored.highlights,
+    exemptedPlayer,
+    payments,
+    totalPoolYuan,
+  };
+}
+
+/**
+ * 第一阶段：局势定性与仲裁分流。
+ * - 常规局 / 3 连跪熔断 / 豁免开关关闭直接返回 lockedCard（无需仲裁）。
+ * - 带飞局（豁免开启）/ 战犯公审 / 功过相抵返回 request 与 5 分钟截止时间。
+ */
+export function evaluateMatch(input: EvaluateMatchInput): BillingDraft {
+  const { matchId, won, scored, config, consecutiveLossesBefore } = input;
+  const nowMs = input.nowMs ?? Date.now();
+  const nextConsecutiveLosses = won ? 0 : consecutiveLossesBefore + 1;
+
+  // 1. 3 连跪熔断优先于所有败局计费与表决
+  if (!won && config.features.losingStreakFuse && nextConsecutiveLosses >= 3) {
+    const draft: BillingDraft = {
+      matchId,
+      won,
+      kind: 'fuse',
+      scored,
+      config,
+      request: null,
+      deadlineMs: null,
+      lockedCard: null,
+      nextConsecutiveLosses,
+      subject: null,
+    };
+    draft.lockedCard = buildFinalCard(draft, { kind: 'useDefault' }, false);
+    return draft;
+  }
+
+  // 2. 胜局：全员 Diff vs 带飞局
+  if (won) {
+    const recipients = scored.scores.filter((p) => p.normalizedScore > 115);
+    const payers = scored.scores.filter(
+      (p) => p.normalizedScore < 85 && !isImmune(p, config.features),
+    );
+    if (recipients.length === 0 || payers.length === 0) {
+      const draft: BillingDraft = {
+        matchId,
+        won,
+        kind: 'peaceful',
+        scored,
+        config,
+        request: null,
+        deadlineMs: null,
+        lockedCard: null,
+        nextConsecutiveLosses,
+        subject: null,
+      };
+      draft.lockedCard = buildFinalCard(draft, { kind: 'useDefault' }, false);
+      return draft;
+    }
+
+    // MVP：我方最高分玩家
+    let mvp = scored.scores[0]!;
+    for (const player of scored.scores.slice(1)) {
+      if (player.normalizedScore > mvp.normalizedScore) mvp = player;
+    }
+    const request: ArbitrationRequest | null = config.features.mvpExemption
+      ? { kind: 'exemption', mvp: toRef(mvp), candidates: payers.map(toRef) }
+      : null;
+
+    const draft: BillingDraft = {
+      matchId,
+      won,
+      kind: 'carry',
+      scored,
+      config,
+      request,
+      deadlineMs: request ? nowMs + ARBITRATION_TIMEOUT_MS : null,
+      lockedCard: null,
+      nextConsecutiveLosses,
+      subject: null,
+    };
+    if (!request) {
+      draft.lockedCard = buildFinalCard(draft, { kind: 'useDefault' }, false);
+    }
+    return draft;
+  }
+
+  // 3. 败局优先级铁律：全场 <70 分突破口 > 终局孤身脱节（每局最多 1 次表决）
+  const lowScorers = scored.scores
+    .filter((p) => p.normalizedScore < 70 && !isImmune(p, config.features))
+    .sort((a, b) => a.normalizedScore - b.normalizedScore);
+
+  if (lowScorers.length > 0) {
+    const culprit = toRef(lowScorers[0]!);
+    return {
+      matchId,
+      won,
+      kind: 'atonement',
+      scored,
+      config,
+      request: { kind: 'unanimousVote', verdict: 'atonement', subject: culprit },
+      deadlineMs: nowMs + ARBITRATION_TIMEOUT_MS,
+      lockedCard: null,
+      nextConsecutiveLosses,
+      subject: culprit,
+    };
+  }
+
+  const isolatedPlayers = scored.scores
+    .filter((p) => p.isolatedDeathAtMs !== null && !isImmune(p, config.features))
+    .sort((a, b) => (a.isolatedDeathAtMs ?? 0) - (b.isolatedDeathAtMs ?? 0));
+
+  if (isolatedPlayers.length > 0) {
+    const culpritScore = isolatedPlayers[0]!;
+    const culprit = toRef(culpritScore);
+    const kind: 'offset' | 'atonement' =
+      culpritScore.normalizedScore > 115 ? 'offset' : 'atonement';
+    return {
+      matchId,
+      won,
+      kind,
+      scored,
+      config,
+      request: { kind: 'unanimousVote', verdict: kind, subject: culprit },
+      deadlineMs: nowMs + ARBITRATION_TIMEOUT_MS,
+      lockedCard: null,
+      nextConsecutiveLosses,
+      subject: culprit,
+    };
+  }
+
+  // 4. 尽力局
+  const draft: BillingDraft = {
+    matchId,
+    won,
+    kind: 'effort',
+    scored,
+    config,
+    request: null,
+    deadlineMs: null,
+    lockedCard: null,
+    nextConsecutiveLosses,
+    subject: null,
+  };
+  draft.lockedCard = buildFinalCard(draft, { kind: 'useDefault' }, false);
+  return draft;
+}
+
+/**
+ * 第二阶段：锁定仲裁结果，产出唯一最终 VerdictCard。
+ * - 若 draft 已锁定（常规局/熔断局），直接原样返回，拒绝二次改账。
+ * - 若超过 5 分钟截止（nowMs >= deadlineMs）或 timedOut=true，一律按 useDefault 锁定。
+ */
+export function resolveArbitration(
+  draft: BillingDraft,
+  decision: ArbitrationDecision,
+  options: ResolveArbitrationOptions = {},
+): VerdictCard {
+  if (draft.lockedCard) return draft.lockedCard;
+  const timedOut =
+    Boolean(options.timedOut) ||
+    (draft.deadlineMs !== null &&
+      options.nowMs !== undefined &&
+      options.nowMs >= draft.deadlineMs);
+  const effectiveDecision: ArbitrationDecision = timedOut ? { kind: 'useDefault' } : decision;
+  return buildFinalCard(draft, effectiveDecision, timedOut);
+}
