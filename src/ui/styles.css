@@ -450,3 +450,15 @@ legend { padding: 0; }
   .ticket__strip, .ticket__perforation { margin-left: -14px; margin-right: -14px; }
   .ticket__perforation::before, .ticket__perforation::after { background: var(--panel); }
 }
+
+/* ---------- T06 import bar & post-match corner mini arbitration bar ---------- */
+.desk__import { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+.desk__importhint { font-size: 11px; color: var(--muted); }
+.arb-corner {
+  position: fixed; right: 20px; bottom: 20px; width: 320px; z-index: 40;
+  background: var(--slate); border: 1px solid var(--gold); border-radius: 6px;
+  padding: 14px 16px; box-shadow: 0 12px 28px rgba(0, 0, 0, .45);
+}
+.arb-corner__head { display: flex; justify-content: space-between; align-items: center; font-size: 13px; color: var(--gold); margin-bottom: 6px; }
+.arb-corner__text { font-size: 12px; color: var(--muted); margin-bottom: 10px; }
+.arb-corner__actions { display: flex; gap: 8px; }

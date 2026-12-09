@@ -1,10 +1,6 @@
 import { useState, type FormEvent } from 'react';
-import { AppConfigSchema, ROLES, type AppConfig } from '../../shared';
-import { OUR_PLAYERS, ROLE_LABELS } from '../mock/adapter';
-
-const PLACEHOLDER_CHANNEL = '0000000000000000';
-const PLACEHOLDER_TOKEN = 'DEMO-ONLY-PLACEHOLDER';
-const PLACEHOLDER_IDS = OUR_PLAYERS.map((_, index) => `900000000000000${index + 1}`);
+import { AppConfigSchema, ROLES, type AppConfig, type MatchPlayerRef } from '../../shared';
+import { ROLE_LABELS } from '../mock/adapter';
 
 const SWITCHES: { key: keyof AppConfig['features']; label: string; hint: string }[] = [
   { key: 'mvpExemption', label: 'MVP 豁免权', hint: '带飞局最高分持 1 张豁免牌' },
@@ -14,10 +10,12 @@ const SWITCHES: { key: keyof AppConfig['features']; label: string; hint: string 
 
 interface Props {
   config: AppConfig;
+  players: MatchPlayerRef[];
   onApply: (config: AppConfig) => void;
 }
 
 interface Draft {
+  enableKook: boolean;
   channelId: string;
   botToken: string;
   mapping: Record<string, string>;
@@ -25,45 +23,50 @@ interface Draft {
   copyToClipboard: boolean;
 }
 
-const toDraft = (config: AppConfig): Draft => ({
-  channelId: config.kook?.channelId ?? PLACEHOLDER_CHANNEL,
-  botToken: config.kook?.botToken ?? PLACEHOLDER_TOKEN,
-  mapping: Object.fromEntries(OUR_PLAYERS.map((player, index): [string, string] => [
-    player.playerId,
-    config.kook?.userIdsByPlayerId[player.playerId] ?? PLACEHOLDER_IDS[index] ?? '',
-  ])),
+const toDraft = (config: AppConfig, players: MatchPlayerRef[]): Draft => ({
+  enableKook: Boolean(config.kook),
+  channelId: config.kook?.channelId ?? '',
+  botToken: config.kook?.botToken ?? '',
+  mapping: Object.fromEntries(
+    players.map((player): [string, string] => [
+      player.playerId,
+      config.kook?.userIdsByPlayerId[player.playerId] ?? '',
+    ]),
+  ),
   features: { ...config.features },
   copyToClipboard: config.copyToClipboard,
 });
 
-export function SettingsPanel({ config, onApply }: Props) {
-  const [draft, setDraft] = useState<Draft>(() => toDraft(config));
+export function SettingsPanel({ config, players, onApply }: Props) {
+  const [draft, setDraft] = useState<Draft>(() => toDraft(config, players));
   const [showToken, setShowToken] = useState(false);
   const [errors, setErrors] = useState<string[]>([]);
   const [notice, setNotice] = useState('');
 
-  const fillPlaceholders = () => {
-    setDraft((current) => ({
-      ...current,
-      channelId: PLACEHOLDER_CHANNEL,
-      botToken: PLACEHOLDER_TOKEN,
-      mapping: Object.fromEntries(OUR_PLAYERS.map((player, index): [string, string] => [player.playerId, PLACEHOLDER_IDS[index] ?? ''])),
-    }));
-    setErrors([]);
-    setNotice('已填入演示占位值，仅存在于当前会话内存。');
-  };
-
   const apply = (event: FormEvent) => {
     event.preventDefault();
+    let kook: AppConfig['kook'];
+    if (draft.enableKook) {
+      const mergedMapping: Record<string, string> = {
+        ...(config.kook?.userIdsByPlayerId ?? {}),
+      };
+      for (const player of players) {
+        const val = (draft.mapping[player.playerId] ?? '').trim();
+        if (val) mergedMapping[player.playerId] = val;
+        else delete mergedMapping[player.playerId];
+      }
+      kook = {
+        botToken: draft.botToken.trim(),
+        channelId: draft.channelId.trim(),
+        userIdsByPlayerId: mergedMapping,
+      };
+    }
+
     const candidate = {
       ...config,
       features: draft.features,
       copyToClipboard: draft.copyToClipboard,
-      kook: {
-        botToken: draft.botToken,
-        channelId: draft.channelId,
-        userIdsByPlayerId: draft.mapping,
-      },
+      kook,
     };
     const result = AppConfigSchema.safeParse(candidate);
     if (!result.success) {
@@ -72,7 +75,11 @@ export function SettingsPanel({ config, onApply }: Props) {
       return;
     }
     setErrors([]);
-    setNotice('已通过 AppConfigSchema 校验并应用到当前演示会话（不写入磁盘、不发起请求）。');
+    setNotice(
+      draft.enableKook
+        ? '已通过 AppConfigSchema 校验并生效（KOOK 推送已开启，历史小号映射已保留）。'
+        : '已通过 AppConfigSchema 校验并生效（当前仅剪贴板保底，不向 KOOK 发起请求）。',
+    );
     onApply(result.data);
   };
 
@@ -80,56 +87,72 @@ export function SettingsPanel({ config, onApply }: Props) {
     <section className="panel" aria-labelledby="settings-title">
       <div className="panel__head">
         <div>
-          <p className="eyebrow">CONFIG / DEMO SESSION</p>
-          <h2 id="settings-title">设置 · 仅当前演示会话</h2>
+          <p className="eyebrow">CONFIG / KOOK & RULES</p>
+          <h2 id="settings-title">设置 · KOOK 通道与规则开关</h2>
         </div>
-        <span className="badge badge--warn">占位数据 · 勿填真实凭据</span>
+        <span className={`badge ${draft.enableKook ? 'badge--gold' : 'badge--quiet'}`}>
+          {draft.enableKook ? 'KOOK 直推启用' : '仅本地剪贴板保底'}
+        </span>
       </div>
 
-      <div className="callout callout--warn" role="note">
-        <strong>仅模拟，不落盘、不外发。</strong> KOOK 频道、Token 与 5 人 ID 映射全部使用占位值，改动只保存在当前页面内存；本原型不调用 KOOK API，也不会持久化任何凭据。请勿粘贴真实 Bot Token 或队友真实 KOOK ID。
+      <div className="callout" role="note">
+        <strong>安全提示：</strong>Bot Token 仅保存在当前运行内存（严禁提交到 Git 仓库）；<code>Channel ID</code> 必须是<strong>文字频道 ID</strong>（非服务器 Guild ID）。修改本局 5 人映射时会自动保留历史大号/小号记录。
       </div>
 
       <form className="settings" onSubmit={apply} noValidate>
         <div className="settings__grid">
           <fieldset className="fieldset">
-            <legend>KOOK 通道（占位）</legend>
+            <legend>KOOK Bot 通道</legend>
+            <label className="checkline">
+              <input
+                type="checkbox"
+                checked={draft.enableKook}
+                onChange={(event) => setDraft({ ...draft, enableKook: event.target.checked })}
+              />
+              <span>启用 KOOK 官方 Bot API 自动推送（关闭时仅使用剪贴板保底）</span>
+            </label>
             <label className="field">
-              <span>Channel ID</span>
+              <span>文字频道 Channel ID</span>
               <input
                 className="mono"
+                disabled={!draft.enableKook}
                 value={draft.channelId}
                 onChange={(event) => setDraft({ ...draft, channelId: event.target.value })}
-                aria-label="KOOK 频道 ID（占位）"
-                placeholder="纯数字占位"
+                aria-label="KOOK 频道 ID"
+                placeholder="纯数字文字频道 ID"
               />
             </label>
             <label className="field">
-              <span>Bot Token（掩码 · 占位）</span>
+              <span>Bot Token（掩码保护）</span>
               <input
                 className="mono"
+                disabled={!draft.enableKook}
                 type={showToken ? 'text' : 'password'}
                 value={draft.botToken}
                 onChange={(event) => setDraft({ ...draft, botToken: event.target.value })}
-                aria-label="KOOK Bot Token（掩码占位）"
-                placeholder="DEMO-ONLY-PLACEHOLDER"
+                aria-label="KOOK Bot Token"
+                placeholder="1/xxxxx..."
               />
             </label>
             <label className="checkline">
-              <input type="checkbox" checked={showToken} onChange={(event) => setShowToken(event.target.checked)} />
-              <span>显示占位 Token 明文</span>
+              <input
+                type="checkbox"
+                disabled={!draft.enableKook}
+                checked={showToken}
+                onChange={(event) => setShowToken(event.target.checked)}
+              />
+              <span>临时显示 Token 明文</span>
             </label>
             <div className="maskpreview">
-              <span>掩码展示</span>
-              <code>{draft.botToken ? `${draft.botToken.slice(0, 2)}•••••••••••• (模拟)` : '未填写'}</code>
+              <span>掩码预览</span>
+              <code>{draft.botToken ? `${draft.botToken.slice(0, 2)}••••••••••••` : '未填写'}</code>
             </div>
-            <button type="button" className="btn btn--ghost btn--small" onClick={fillPlaceholders}>填入演示占位值</button>
           </fieldset>
 
           <fieldset className="fieldset">
-            <legend>游戏 ID ↔ KOOK 用户 ID（占位）</legend>
+            <legend>游戏账号 ↔ KOOK 用户 ID（房主兜底修改）</legend>
             <div className="mapping">
-              {OUR_PLAYERS.map((player, index) => (
+              {players.map((player, index) => (
                 <label className="field field--row" key={player.playerId}>
                   <span className="mapping__who">
                     <em className="mono">{ROLES[index] ?? 'TOP'}</em>
@@ -139,13 +162,16 @@ export function SettingsPanel({ config, onApply }: Props) {
                   <span className="mapping__arrow" aria-hidden="true">↔</span>
                   <input
                     className="mono"
+                    disabled={!draft.enableKook}
                     value={draft.mapping[player.playerId] ?? ''}
-                    onChange={(event) => setDraft({
-                      ...draft,
-                      mapping: { ...draft.mapping, [player.playerId]: event.target.value },
-                    })}
-                    aria-label={`${player.displayName} 的 KOOK 用户 ID（占位）`}
-                    placeholder="纯数字占位"
+                    onChange={(event) =>
+                      setDraft({
+                        ...draft,
+                        mapping: { ...draft.mapping, [player.playerId]: event.target.value },
+                      })
+                    }
+                    aria-label={`${player.displayName} 的 KOOK 用户 ID`}
+                    placeholder="纯数字 KOOK User ID"
                   />
                 </label>
               ))}
@@ -161,10 +187,12 @@ export function SettingsPanel({ config, onApply }: Props) {
                 <input
                   type="checkbox"
                   checked={draft.features[item.key]}
-                  onChange={(event) => setDraft({
-                    ...draft,
-                    features: { ...draft.features, [item.key]: event.target.checked },
-                  })}
+                  onChange={(event) =>
+                    setDraft({
+                      ...draft,
+                      features: { ...draft.features, [item.key]: event.target.checked },
+                    })
+                  }
                 />
                 <span className="switch__body">
                   <strong>{item.label}</strong>
@@ -181,7 +209,7 @@ export function SettingsPanel({ config, onApply }: Props) {
               />
               <span className="switch__body">
                 <strong>剪贴板纯文本保底</strong>
-                <small>复制最终卡纯文本供手动转微信群</small>
+                <small>出卡时同步复制纯文本供转微信群，KOOK 失败时自动回退</small>
               </span>
               <span className="switch__state mono">{draft.copyToClipboard ? 'ON' : 'OFF'}</span>
             </label>
@@ -196,8 +224,18 @@ export function SettingsPanel({ config, onApply }: Props) {
         {notice && <p className="notice" role="status">{notice}</p>}
 
         <div className="settings__actions">
-          <button type="submit" className="btn btn--gold">应用（仅本会话）</button>
-          <button type="button" className="btn btn--ghost" onClick={() => { setDraft(toDraft(config)); setErrors([]); setNotice('已还原为上次应用的配置。'); }}>还原</button>
+          <button type="submit" className="btn btn--gold">保存并应用配置</button>
+          <button
+            type="button"
+            className="btn btn--ghost"
+            onClick={() => {
+              setDraft(toDraft(config, players));
+              setErrors([]);
+              setNotice('已还原为上次应用的配置。');
+            }}
+          >
+            还原
+          </button>
         </div>
       </form>
     </section>

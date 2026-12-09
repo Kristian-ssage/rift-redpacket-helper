@@ -1,49 +1,77 @@
-import { useState, type FormEvent } from 'react';
-import type { AppConfig, ArbitrationDecision } from '../../shared';
-import {
-  buildScoredMatch,
-  effectiveScenario,
-  formatYuan,
-  ROLE_LABELS,
-  SCENARIOS,
-  scoreBand,
-  type DemoRound,
-  type LockedRound,
-} from '../mock/adapter';
+import { useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import type { AppConfig, ArbitrationDecision, MatchSnapshot } from '../../shared';
+import { formatYuan, ROLE_LABELS, SCENARIOS, scoreBand } from '../mock/adapter';
+import type { ActiveRound, LockedRoundRecord } from '../runtime/session';
 
 interface Props {
   config: AppConfig;
-  round: DemoRound | null;
-  rounds: LockedRound[];
+  round: ActiveRound | null;
+  rounds: LockedRoundRecord[];
   selectedIndex: number | null;
-  onStart: (id: string) => void;
+  consecutiveLosses: number;
+  intakeError: string;
+  onStartScenario: (id: string) => void;
+  onImportSnapshot: (snapshot: MatchSnapshot, label: string) => void;
   onDecision: (decision: ArbitrationDecision) => void;
   onSelectRound: (index: number) => void;
 }
 
-export function VerdictDesk({ config, round, rounds, selectedIndex, onStart, onDecision, onSelectRound }: Props) {
+export function VerdictDesk({
+  config,
+  round,
+  rounds,
+  selectedIndex,
+  consecutiveLosses,
+  intakeError,
+  onStartScenario,
+  onImportSnapshot,
+  onDecision,
+  onSelectRound,
+}: Props) {
   const [exemptId, setExemptId] = useState('');
-  const arbitrating = Boolean(round && !round.card && round.request);
-  // 仲裁中的本局一律使用开局时冻结的额度与开关，设置页与启动定额的改动不影响本局。
+  const [fileError, setFileError] = useState('');
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const arbitrating = Boolean(round && !round.card && round.draft.request);
   const activeConfig = round ? round.lockedConfig : config;
   const amounts = activeConfig.amounts;
-  const scenario = round ? effectiveScenario(round.scenario, activeConfig.features) : null;
-  const scored = scenario ? buildScoredMatch(scenario, activeConfig.features) : null;
-  const request = arbitrating ? round?.request : null;
+  const scored = round ? round.scored : null;
+  const request = arbitrating ? round?.draft.request ?? null : null;
   const totalPool = rounds.reduce((sum, item) => sum + item.card.totalPoolYuan, 0);
-  const votePrompt = request?.kind === 'unanimousVote'
-    ? request.verdict === 'atonement'
-      ? amounts.atonementYuan > 0
-        ? `战犯公审（默认 0 元，通过后 ${amounts.atonementYuan} 元 / 4 个包）`
-        : '战犯公审（默认 0 元；当前赎罪包额度为 0 元，通过后仍无红包指令）'
-      : amounts.consolationPerPlayerYuan > 0
-        ? `功过相抵（默认 0 元，通过后其余 4 人各 ${amounts.consolationPerPlayerYuan} 元安慰包）`
-        : '功过相抵（默认 0 元；当前安慰包额度为 0 元，通过后仍无红包指令）'
-    : '';
+
+  const votePrompt =
+    request?.kind === 'unanimousVote'
+      ? request.verdict === 'atonement'
+        ? amounts.atonementYuan > 0
+          ? `战犯公审（默认 0 元，通过后 ${amounts.atonementYuan} 元 / 4 个包）`
+          : '战犯公审（默认 0 元；当前赎罪包额度为 0 元，通过后仍无红包指令）'
+        : amounts.consolationPerPlayerYuan > 0
+          ? `功过相抵（默认 0 元，通过后其余 4 人各 ${amounts.consolationPerPlayerYuan} 元安慰包）`
+          : '功过相抵（默认 0 元；当前安慰包额度为 0 元，通过后仍无红包指令）'
+      : '';
 
   const submitExemption = (event: FormEvent) => {
     event.preventDefault();
     if (exemptId) onDecision({ kind: 'exemptPlayer', playerId: exemptId });
+  };
+
+  const handleFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as MatchSnapshot;
+      if (!parsed || typeof parsed.matchId !== 'string' || !Array.isArray(parsed.players)) {
+        setFileError('JSON 结构不符合 MatchSnapshot 共享契约。');
+        return;
+      }
+      setFileError('');
+      setExemptId('');
+      onImportSnapshot(parsed, file.name);
+    } catch {
+      setFileError('无法解析该 JSON 文件，请确认是合法的对局快照。');
+    }
   };
 
   return (
@@ -52,25 +80,55 @@ export function VerdictDesk({ config, round, rounds, selectedIndex, onStart, onD
         <div>
           <p className="eyebrow">POST-MATCH REFEREE DESK</p>
           <h2 id="desk-title">赛后裁判台</h2>
-          <p className="desk__lead">选择一局模拟赛况 → 5 分钟仲裁或跳过 → 锁定唯一最终卡。</p>
+          <p className="desk__lead">导入 LCU/SGP 采集快照或演练赛况 → 真实 T03 评分 & T04 账单 → 5 分钟仲裁 → 锁定唯一最终卡。</p>
         </div>
         <div className="desk__stats">
           <div><span>已锁定局数</span><strong className="mono">{String(rounds.length).padStart(2, '0')}</strong></div>
+          <div><span>当前连败</span><strong className="mono">{consecutiveLosses} / 3</strong></div>
           <div><span>今晚奖池应发</span><strong className="mono">¥ {formatYuan(totalPool)}</strong></div>
-          <div><span>当前状态</span><strong>{arbitrating ? '仲裁中' : round?.card ? '已锁定' : '待选赛况'}</strong></div>
+          <div><span>当前状态</span><strong>{arbitrating ? '仲裁中' : round?.card ? '已锁定' : '待赛后采集'}</strong></div>
         </div>
       </div>
 
       <fieldset className="scenariopicker" disabled={arbitrating}>
-        <legend>模拟赛况 · 选一局开始</legend>
+        <legend>载入对局 · 真实快照导入 / 快速演练</legend>
+        <div className="desk__import">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".json,application/json"
+            style={{ display: 'none' }}
+            onChange={handleFileChange}
+          />
+          <button
+            type="button"
+            className="btn btn--gold btn--small"
+            onClick={() => fileInputRef.current?.click()}
+          >
+            导入 MatchSnapshot JSON（实算评分）
+          </button>
+          <span className="desk__importhint">
+            经过 T02 五排过滤 → T03 五路对位评分与坐标脱节检测 → T04 账单状态机
+          </span>
+        </div>
+        {(fileError || intakeError) && (
+          <p className="errors" role="alert" style={{ marginBottom: 10 }}>
+            {fileError || intakeError}
+          </p>
+        )}
+
         <div className="scenariogrid">
           {SCENARIOS.map((item) => (
             <button
               type="button"
-              className={`scenario ${round?.scenario.id === item.id ? 'is-active' : ''}`}
+              className={`scenario ${round?.label === item.label ? 'is-active' : ''}`}
               key={item.id}
-              onClick={() => { setExemptId(''); onStart(item.id); }}
-              aria-pressed={round?.scenario.id === item.id}
+              onClick={() => {
+                setFileError('');
+                setExemptId('');
+                onStartScenario(item.id);
+              }}
+              aria-pressed={round?.label === item.label}
             >
               <span className="scenario__flow">{item.flow}</span>
               <strong>{item.label}</strong>
@@ -78,19 +136,29 @@ export function VerdictDesk({ config, round, rounds, selectedIndex, onStart, onD
             </button>
           ))}
         </div>
-        {arbitrating && <p className="scenariopicker__hint">本局仲裁未结束（或等待 5 分钟超时），额度与配置已锁定，结束后才能选择下一局。</p>}
+        {arbitrating && (
+          <p className="scenariopicker__hint">
+            本局仲裁未结束（或等待 5 分钟超时），额度与配置已锁定，结束后才能进入下一局。
+          </p>
+        )}
       </fieldset>
 
       <div className="desk__cols">
         <section className="card scoreboard" aria-labelledby="score-title">
           <div className="card__head">
             <h3 id="score-title">五路归一化记分</h3>
-            <span className="mono">{scenario ? '队内均分 100' : '暂无数据'}</span>
+            <span className="mono">{scored ? '队内均分 100' : '暂无数据'}</span>
           </div>
           {scored ? (
             <table className="scoretable">
               <thead>
-                <tr><th scope="col">分路</th><th scope="col">选手</th><th scope="col">得分</th><th scope="col">档位</th><th scope="col">判定</th></tr>
+                <tr>
+                  <th scope="col">分路</th>
+                  <th scope="col">选手</th>
+                  <th scope="col">得分</th>
+                  <th scope="col">档位</th>
+                  <th scope="col">判定</th>
+                </tr>
               </thead>
               <tbody>
                 {scored.scores.map((player) => {
@@ -99,7 +167,7 @@ export function VerdictDesk({ config, round, rounds, selectedIndex, onStart, onD
                     <tr key={player.playerId}>
                       <td className="mono">{player.role} <small>{ROLE_LABELS[player.role]}</small></td>
                       <td>{player.displayName}</td>
-                      <td className={`mono score score--${band.tone}`}>{player.normalizedScore.toFixed(0)}</td>
+                      <td className={`mono score score--${band.tone}`}>{player.normalizedScore.toFixed(1)}</td>
                       <td>{band.label}</td>
                       <td>
                         {player.hasImmunity && <span className="tag tag--gold">免死金牌</span>}
@@ -112,13 +180,13 @@ export function VerdictDesk({ config, round, rounds, selectedIndex, onStart, onD
               </tbody>
             </table>
           ) : (
-            <p className="card__empty">选择一局赛况后，这里显示队内 100 分归一化记分与档位判定（演示数据 · 等宽数字）。</p>
+            <p className="card__empty">导入真实对局 JSON 或选择演练赛况后，显示队内 100 分归一化记分与高光/脱节判定。</p>
           )}
         </section>
 
         <section className="card arbpanel" aria-labelledby="arb-title">
           <div className="card__head">
-            <h3 id="arb-title">5 分钟仲裁台</h3>
+            <h3 id="arb-title">5 分钟仲裁台（房主兜底）</h3>
             <span className="mono" role="timer" aria-label={`剩余 ${round?.secondsLeft ?? 0} 秒`}>
               {arbitrating
                 ? `${String(Math.floor((round?.secondsLeft ?? 0) / 60)).padStart(2, '0')}:${String((round?.secondsLeft ?? 0) % 60).padStart(2, '0')}`
@@ -136,7 +204,9 @@ export function VerdictDesk({ config, round, rounds, selectedIndex, onStart, onD
 
           {request?.kind === 'exemption' && (
             <form className="arbform" onSubmit={submitExemption}>
-              <p className="arbform__lead">MVP <strong>@{request.mvp.displayName}</strong> 持有 1 张豁免牌，5 分钟内可免除 1 名付款队友。</p>
+              <p className="arbform__lead">
+                MVP <strong>@{request.mvp.displayName}</strong> 持有 1 张豁免牌，5 分钟内可免除 1 名付款队友。
+              </p>
               <fieldset className="fieldset fieldset--compact">
                 <legend>指定豁免人</legend>
                 {request.candidates.map((candidate) => (
@@ -153,8 +223,16 @@ export function VerdictDesk({ config, round, rounds, selectedIndex, onStart, onD
                 ))}
               </fieldset>
               <div className="arbform__actions">
-                <button type="submit" className="btn btn--gold btn--small" disabled={!exemptId}>确认豁免 · 扣减奖池</button>
-                <button type="button" className="btn btn--ghost btn--small" onClick={() => onDecision({ kind: 'useDefault' })}>维持不豁免</button>
+                <button type="submit" className="btn btn--gold btn--small" disabled={!exemptId}>
+                  确认豁免 · 扣减奖池
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--small"
+                  onClick={() => onDecision({ kind: 'useDefault' })}
+                >
+                  维持不豁免
+                </button>
               </div>
               <p className="arbform__note">超时按不豁免锁定；豁免直接缩奖池，其余付款人不补差价。</p>
             </form>
@@ -166,8 +244,20 @@ export function VerdictDesk({ config, round, rounds, selectedIndex, onStart, onD
                 针对 <strong>@{request.subject.displayName}</strong> 的{votePrompt}。
               </p>
               <div className="arbform__actions">
-                <button type="button" className="btn btn--gold btn--small" onClick={() => onDecision({ kind: 'unanimousApproval' })}>4/4 全票通过</button>
-                <button type="button" className="btn btn--ghost btn--small" onClick={() => onDecision({ kind: 'useDefault' })}>维持默认</button>
+                <button
+                  type="button"
+                  className="btn btn--gold btn--small"
+                  onClick={() => onDecision({ kind: 'unanimousApproval' })}
+                >
+                  4/4 全票通过
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--small"
+                  onClick={() => onDecision({ kind: 'useDefault' })}
+                >
+                  维持默认（0 元）
+                </button>
               </div>
               <p className="arbform__note">每局最多 1 次表决；5 分钟未全票通过一律 0 元免单。</p>
             </div>
@@ -175,13 +265,19 @@ export function VerdictDesk({ config, round, rounds, selectedIndex, onStart, onD
 
           {!arbitrating && round?.card && (
             <div className="arbform">
-              <p className="arbform__lead"><strong>本局已锁定</strong>：{round.card.title}，奖池 ¥{formatYuan(round.card.totalPoolYuan)}。</p>
-              <p className="arbform__note">{round.note || '常规局跳过仲裁，直接锁定并模拟推送最终判决书。'}</p>
-              <p className="arbform__note">一次局只锁定一张最终卡；局记录与卡片金额同源，可继续选择下一局。</p>
+              <p className="arbform__lead">
+                <strong>本局已锁定</strong>：{round.card.title}，奖池 ¥{formatYuan(round.card.totalPoolYuan)}。
+              </p>
+              <p className="arbform__note">{round.note || '常规局跳过仲裁，已锁定最终判决书。'}</p>
+              {round.deliveryNote && <p className="notice" role="status">{round.deliveryNote}</p>}
             </div>
           )}
 
-          {!round && <p className="card__empty">常规局直接锁定；豁免局与争议局在此弹出 5 分钟仲裁条（赛后普通桌面窗口，非游戏内 Overlay）。</p>}
+          {!round && (
+            <p className="card__empty">
+              常规局与 3 连跪熔断自动锁定；豁免局与争议局在此及右下角弹出 5 分钟仲裁条（非游戏内 Overlay）。
+            </p>
+          )}
         </section>
       </div>
 
