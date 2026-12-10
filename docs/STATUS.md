@@ -16,6 +16,15 @@
 
 ## 交接日志（按时间倒序，最新写在最上面）
 
+### [2026-12-10 11:05] Sal / Antigravity — 补齐「纯只读历史对局拉取 + 脱敏 JSON 导出」功能
+- **完成内容**：
+  - 在 [`src/lcu/collector.ts`](../src/lcu/collector.ts) 新增纯只读 `listRecentMatches(limit)`（拉取最近最多 20 场历史对局摘要）与 `collectHistoricalMatch(gameId, { ourPuuid, assumeFiveStack })`（支持房主从历史列表手动选定五排局实算，同时仍严格保留召唤师峡谷经典模式、≥5 分钟、AFK 过滤，100% 复用既有 LCU GET 白名单）。
+  - 在 [`src/ui/App.tsx`](../src/ui/App.tsx) 与 [`src/ui/components/VerdictDesk.tsx`](../src/ui/components/VerdictDesk.tsx) 裁判台新增「读取客户端历史对局」按钮、历史对局下拉选择 +「载入该历史五排实算」及「导出脱敏 JSON（供 T07 校准）」按钮，方便 Windows 端直接拉取既往五排战绩完成实算、KOOK 推送与 `T07` 校准。
+  - 在 [`src/lcu/lcu.test.ts`](../src/lcu/lcu.test.ts) 新增历史对局拉取、手动确认五排与大乱斗过滤回归单测。
+- **变更文件**：`src/lcu/collector.ts`、`src/lcu/index.ts`、`src/lcu/lcu.test.ts`、`src/ui/App.tsx`、`src/ui/components/VerdictDesk.tsx`、`docs/STATUS.md`。
+- **验证结果**：`npm test` **62 / 62 全部通过**（含 ACE 安全红线静态自检），`npm run build` 零错误通过。
+- **建议下一棒接手**：在 Windows 机拉取最新 `main` 重新打包 `.exe` 后，不用现凑五排，直接点「读取客户端历史对局」选以前打过的五排局即可实测全流程并导出脱敏 JSON 到 `fixtures/private/` 完成 `T07` 校准。
+
 ### [2026-12-09 19:40] 872216051bill / Antigravity — 完成 `T06B`：Tauri 原生桥接（KOOK HTTP/WebSocket、LCU 纯只读监听、原生剪贴板）与 Release 打包
 - **完成内容**：
   - **KOOK 原生 HTTP & WebSocket 网关（[`src-tauri/src/kook.rs`](../src-tauri/src/kook.rs)）**：

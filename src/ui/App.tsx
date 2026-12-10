@@ -10,7 +10,11 @@ import {
   type VerdictCard,
 } from '../shared';
 import { evaluateMatch } from '../billing';
-import { createReadOnlyCollector, type ReadOnlyMatchCollector } from '../lcu';
+import {
+  createReadOnlyCollector,
+  type ReadOnlyMatchCollector,
+  type RecentMatchSummary,
+} from '../lcu';
 import type { OpeningClaimSession, VotingSession } from '../notifier';
 import { StartupPanel } from './components/StartupPanel';
 import { SettingsPanel } from './components/SettingsPanel';
@@ -38,6 +42,7 @@ import {
 } from './runtime/session';
 import {
   createTauriLcuClient,
+  discoverNativeLcu,
   isTauriRuntime,
   startNativeKookGateway,
   startNativeLcuWatcher,
@@ -72,6 +77,10 @@ export function App() {
   const [kookWsConnected, setKookWsConnected] = useState(false);
   const [lcuStatusText, setLcuStatusText] = useState(nativeMode ? '国服监听未开启' : '浏览器模式');
   const [lcuWatching, setLcuWatching] = useState(false);
+  const [recentMatches, setRecentMatches] = useState<RecentMatchSummary[]>([]);
+  const [historyPuuid, setHistoryPuuid] = useState<string | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [lastCollectedSnapshot, setLastCollectedSnapshot] = useState<MatchSnapshot | null>(null);
 
   // 单实例 Notifier，同一配置内复用以保证按 channel + matchId/sessionId 幂等防重发。
   const notifier = useMemo(() => createRuntimeNotifier(config), [config]);
@@ -370,6 +379,7 @@ export function App() {
       return;
     }
     setIntakeError('');
+    setLastCollectedSnapshot(snapshot);
     const ourRefs = snapshot.players
       .filter((p) => p.teamId === snapshot.ourTeamId)
       .map((p) => ({ playerId: p.playerId, displayName: p.displayName }));
@@ -430,6 +440,70 @@ export function App() {
       setLcuWatching(true);
     } else {
       setLcuWatching(false);
+    }
+  };
+
+  const ensureNativeCollector = async (): Promise<ReadOnlyMatchCollector | null> => {
+    if (!nativeMode) {
+      setIntakeError('读取客户端历史对局需要在 Windows 桌面端（Tauri）中运行。');
+      return null;
+    }
+    if (lcuCollectorRef.current) return lcuCollectorRef.current;
+    const discovery = await discoverNativeLcu();
+    if (discovery.status !== 'ready' || !discovery.credentials) {
+      setLcuStatusText(discovery.hint);
+      setIntakeError(discovery.hint);
+      return null;
+    }
+    const collector = createReadOnlyCollector({
+      lcu: createTauriLcuClient(discovery.credentials),
+    });
+    lcuCollectorRef.current = collector;
+    setLcuStatusText(`已连接国服大厅（纯只读端口 ${discovery.credentials.port}）`);
+    return collector;
+  };
+
+  const loadRecentHistory = async () => {
+    setHistoryLoading(true);
+    setIntakeError('');
+    try {
+      const collector = await ensureNativeCollector();
+      if (!collector) return;
+      const res = await collector.listRecentMatches(10);
+      setHistoryPuuid(res.ourPuuid);
+      setRecentMatches(res.matches);
+      if (res.matches.length === 0) {
+        setIntakeError('未从客户端读到近期历史对局，请确认已在国服大厅登录。');
+      }
+    } catch {
+      setIntakeError('读取历史对局失败，请确认国服客户端处于大厅状态。');
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
+  const collectHistoryMatch = async (gameId: string) => {
+    if (!gameId || (round && !round.card)) return;
+    setHistoryLoading(true);
+    setIntakeError('');
+    try {
+      const collector = await ensureNativeCollector();
+      if (!collector) return;
+      const res = await collector.collectHistoricalMatch(gameId, {
+        ourPuuid: historyPuuid ?? undefined,
+        assumeFiveStack: true,
+      });
+      if (res.status === 'collected' && res.snapshot) {
+        importSnapshot(res.snapshot, `历史-${gameId}`);
+      } else if (res.eligibility) {
+        setIntakeError(res.eligibility.message);
+      } else {
+        setIntakeError(`拉取历史对局 ${gameId} 失败（${res.reason ?? 'unknown'}）。`);
+      }
+    } catch {
+      setIntakeError(`拉取历史对局 ${gameId} 时发生异常，请重试。`);
+    } finally {
+      setHistoryLoading(false);
     }
   };
 
@@ -631,6 +705,12 @@ export function App() {
               selectedIndex={selectedIndex}
               consecutiveLosses={consecutiveLosses}
               intakeError={intakeError}
+              nativeMode={nativeMode}
+              recentMatches={recentMatches}
+              historyLoading={historyLoading}
+              lastSnapshot={lastCollectedSnapshot}
+              onLoadRecentHistory={loadRecentHistory}
+              onCollectHistoryMatch={collectHistoryMatch}
               onStartScenario={startScenario}
               onImportSnapshot={importSnapshot}
               onDecision={decide}

@@ -240,3 +240,76 @@ test('ACE 安全红线静态自检：src/lcu 源码不含任何高危内存/对�
     }
   }
 });
+
+test('历史对局纯只读拉取：listRecentMatches 倒序返回，collectHistoricalMatch 支持手动确认五排且仍过滤大乱斗', async () => {
+  const aramMatch = { ...makeRawMatch(), gameId: 90009999, gameMode: 'ARAM', mapId: 12 };
+  const classicMatch = { ...makeRawMatch(), gameId: 90008888 };
+
+  const collector = createReadOnlyCollector({
+    lcu: {
+      async getJson<T = unknown>(reqPath: string): Promise<T> {
+        if (reqPath === '/lol-summoner/v1/current-summoner') {
+          return { puuid: 'puuid-1' } as T;
+        }
+        if (reqPath.startsWith('/lol-match-history/v1/products/lol/puuid-1/matches')) {
+          return {
+            games: {
+              games: [
+                {
+                  gameId: 90009999,
+                  gameCreation: 1_700_000_000_000,
+                  gameDuration: 1200,
+                  gameMode: 'ARAM',
+                  mapId: 12,
+                  queueId: 450,
+                  participants: [{ stats: { win: false } }],
+                },
+                {
+                  gameId: 90008888,
+                  gameCreation: 1_700_005_000_000,
+                  gameDuration: 1920,
+                  gameMode: 'CLASSIC',
+                  mapId: 11,
+                  queueId: 430,
+                  participants: [{ stats: { win: true } }],
+                },
+              ],
+            },
+          } as T;
+        }
+        if (reqPath === '/lol-match-history/v1/games/90008888') return classicMatch as T;
+        if (reqPath === '/lol-match-history/v1/games/90009999') return aramMatch as T;
+        if (reqPath.endsWith('/timeline')) return makeRawTimeline() as T;
+        return null as T;
+      },
+    },
+    wait: async () => {},
+  });
+
+  const list = await collector.listRecentMatches(10);
+  assert.equal(list.ourPuuid, 'puuid-1');
+  assert.equal(list.matches.length, 2);
+  assert.equal(list.matches[0]?.gameId, '90008888');
+  assert.equal(list.matches[0]?.won, true);
+  assert.equal(list.matches[0]?.durationMs, 1_920_000);
+
+  // 未缓存大厅时，默认按非五排拦截
+  const withoutFlag = await collector.collectHistoricalMatch('90008888', { ourPuuid: 'puuid-1' });
+  assert.equal(withoutFlag.status, 'ignored');
+
+  // 房主手动选定历史五排时放行采集
+  const withFlag = await collector.collectHistoricalMatch('90008888', {
+    ourPuuid: 'puuid-1',
+    assumeFiveStack: true,
+  });
+  assert.equal(withFlag.status, 'collected');
+  assert.equal(withFlag.snapshot?.premadePlayerIds?.length, 5);
+
+  // 即使勾选五排，大乱斗仍被严格过滤
+  const aramRes = await collector.collectHistoricalMatch('90009999', {
+    ourPuuid: 'puuid-1',
+    assumeFiveStack: true,
+  });
+  assert.equal(aramRes.status, 'ignored');
+  assert.equal(aramRes.eligibility?.reason, 'not_classic_sr');
+});

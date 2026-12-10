@@ -89,8 +89,39 @@ interface RawEogBlock {
   gameId?: number | string;
 }
 
+interface RawHistoryEntry {
+  gameId?: number | string;
+  gameCreation?: number;
+  gameDuration?: number;
+  gameMode?: string;
+  mapId?: number;
+  queueId?: number;
+  participants?: { stats?: { win?: boolean } }[];
+}
+
 const defaultWait = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
+
+export interface RecentMatchSummary {
+  gameId: string;
+  gameCreationMs: number;
+  durationMs: number;
+  gameMode: string;
+  mapId: number;
+  queueId: number;
+  won: boolean | null;
+}
+
+export interface RecentMatchListResult {
+  ourPuuid: string | null;
+  matches: RecentMatchSummary[];
+}
+
+export interface CollectHistoricalOptions {
+  ourPuuid?: string;
+  /** 历史对局无法再读赛前大厅，房主手动确认该局为五排时置为 true。 */
+  assumeFiveStack?: boolean;
+}
 
 export interface ReadOnlyMatchCollector {
   /** 仅在 Lobby 阶段读取一次 5 人名单并缓存 PUUID。 */
@@ -100,6 +131,10 @@ export interface ReadOnlyMatchCollector {
   handleGameflowPhase(phase: GameflowPhase): Promise<CollectResult | null>;
   /** 根据 gameId 手动执行一次只读采集（含 LCU→SGP 降级与时间轴 3 次重试）。 */
   collectMatchById(gameId: string, ourPuuid?: string): Promise<CollectResult>;
+  /** 纯只读拉取当前召唤师最近 N 场历史对局摘要（默认 10，上限 20）。 */
+  listRecentMatches(limit?: number): Promise<RecentMatchListResult>;
+  /** 拉取指定历史对局并按规则校验（支持房主手动确认该历史局为五排）。 */
+  collectHistoricalMatch(gameId: string, options?: CollectHistoricalOptions): Promise<CollectResult>;
 }
 
 export function createReadOnlyCollector(options: CollectorOptions): ReadOnlyMatchCollector {
@@ -152,6 +187,76 @@ export function createReadOnlyCollector(options: CollectorOptions): ReadOnlyMatc
     return null;
   }
 
+  async function collectMatchInternal(
+    gameId: string,
+    opts: CollectHistoricalOptions,
+  ): Promise<CollectResult> {
+    let rawMatch: RawLcuMatch | null = null;
+    let source: 'lcu' | 'sgp' = 'lcu';
+
+    try {
+      rawMatch = await safeGet<RawLcuMatch>(
+        `/lol-match-history/v1/games/${encodeURIComponent(gameId)}`,
+      );
+    } catch {
+      rawMatch = null;
+    }
+
+    if ((!rawMatch || needsSgpFallback(rawMatch)) && sgp) {
+      try {
+        const sgpMatch = await sgp.getMatchDetail(gameId);
+        if (sgpMatch) {
+          rawMatch = sgpMatch;
+          source = 'sgp';
+        }
+      } catch {
+        // 保留已有 LCU 详情作为兜底
+      }
+    }
+
+    if (!rawMatch) {
+      return { status: 'error', reason: 'match_detail_unavailable' };
+    }
+
+    const rawTimeline = await fetchTimelineWithRetries(gameId);
+    const normalized = normalizeMatchSnapshot({
+      rawMatch,
+      rawTimeline,
+      premadePlayerIds: cachedPremade.length > 0 ? cachedPremade.map((p) => p.playerId) : null,
+      ourPuuid: opts.ourPuuid,
+    });
+    const ourTeamIds = normalized.players
+      .filter((p) => p.teamId === normalized.ourTeamId)
+      .map((p) => p.playerId);
+    const snapshot =
+      opts.assumeFiveStack && ourTeamIds.length === 5
+        ? { ...normalized, premadePlayerIds: ourTeamIds }
+        : normalized;
+
+    const eligibility = validateFiveStackMatch(snapshot);
+    if (!eligibility.eligible) {
+      return {
+        status: eligibility.requiresManualReview ? 'manual_review' : 'ignored',
+        eligibility,
+        snapshot,
+        source,
+        timelineDegraded: snapshot.timeline === null,
+      };
+    }
+
+    if (onSnapshotSaved) {
+      await onSnapshotSaved(snapshot);
+    }
+
+    return {
+      status: 'collected',
+      eligibility,
+      snapshot,
+      source,
+      timelineDegraded: snapshot.timeline === null,
+    };
+  }
+
   const collector: ReadOnlyMatchCollector = {
     async captureLobbyPremade(): Promise<MatchPlayerRef[]> {
       const lobby = await safeGet<RawLobby>('/lol-lobby/v2/lobby');
@@ -172,63 +277,57 @@ export function createReadOnlyCollector(options: CollectorOptions): ReadOnlyMatc
     },
 
     async collectMatchById(gameId: string, ourPuuid?: string): Promise<CollectResult> {
-      let rawMatch: RawLcuMatch | null = null;
-      let source: 'lcu' | 'sgp' = 'lcu';
+      return collectMatchInternal(gameId, { ourPuuid, assumeFiveStack: false });
+    },
 
-      try {
-        rawMatch = await safeGet<RawLcuMatch>(
-          `/lol-match-history/v1/games/${encodeURIComponent(gameId)}`,
-        );
-      } catch {
-        rawMatch = null;
+    async collectHistoricalMatch(
+      gameId: string,
+      opts: CollectHistoricalOptions = {},
+    ): Promise<CollectResult> {
+      return collectMatchInternal(gameId, opts);
+    },
+
+    async listRecentMatches(limit = 10): Promise<RecentMatchListResult> {
+      const clamped = Math.max(1, Math.min(20, Math.floor(limit)));
+      const current = await safeGet<{ puuid?: string }>('/lol-summoner/v1/current-summoner');
+      const ourPuuid = typeof current?.puuid === 'string' && current.puuid.length > 0 ? current.puuid : null;
+      if (!ourPuuid) {
+        return { ourPuuid: null, matches: [] };
       }
+      const rawHistory = await safeGet<{
+        games?:
+          | { games?: RawHistoryEntry[] }
+          | RawHistoryEntry[];
+      }>(
+        `/lol-match-history/v1/products/lol/${encodeURIComponent(ourPuuid)}/matches?begIndex=0&endIndex=${clamped}`,
+      );
+      const entries: RawHistoryEntry[] = Array.isArray(rawHistory?.games)
+        ? rawHistory.games
+        : Array.isArray(rawHistory?.games?.games)
+          ? rawHistory.games.games
+          : [];
 
-      if ((!rawMatch || needsSgpFallback(rawMatch)) && sgp) {
-        try {
-          const sgpMatch = await sgp.getMatchDetail(gameId);
-          if (sgpMatch) {
-            rawMatch = sgpMatch;
-            source = 'sgp';
-          }
-        } catch {
-          // 保留已有 LCU 详情作为兜底
-        }
-      }
+      const matches: RecentMatchSummary[] = entries
+        .filter((g) => g && g.gameId !== undefined && g.gameId !== null)
+        .map((g) => {
+          const durationSec = typeof g.gameDuration === 'number' ? g.gameDuration : 0;
+          const durationMs = durationSec > 100_000 ? durationSec : durationSec * 1000;
+          const firstParticipant = Array.isArray(g.participants) ? g.participants[0] : undefined;
+          const won = typeof firstParticipant?.stats?.win === 'boolean' ? firstParticipant.stats.win : null;
+          return {
+            gameId: String(g.gameId),
+            gameCreationMs: typeof g.gameCreation === 'number' ? g.gameCreation : 0,
+            durationMs,
+            gameMode: typeof g.gameMode === 'string' ? g.gameMode : 'UNKNOWN',
+            mapId: typeof g.mapId === 'number' ? g.mapId : 0,
+            queueId: typeof g.queueId === 'number' ? g.queueId : 0,
+            won,
+          };
+        })
+        .sort((a, b) => b.gameCreationMs - a.gameCreationMs)
+        .slice(0, clamped);
 
-      if (!rawMatch) {
-        return { status: 'error', reason: 'match_detail_unavailable' };
-      }
-
-      const rawTimeline = await fetchTimelineWithRetries(gameId);
-      const snapshot = normalizeMatchSnapshot({
-        rawMatch,
-        rawTimeline,
-        premadePlayerIds: cachedPremade.length > 0 ? cachedPremade.map((p) => p.playerId) : null,
-        ourPuuid,
-      });
-
-      const eligibility = validateFiveStackMatch(snapshot);
-      if (!eligibility.eligible) {
-        return {
-          status: eligibility.requiresManualReview ? 'manual_review' : 'ignored',
-          eligibility,
-          snapshot,
-          source,
-          timelineDegraded: snapshot.timeline === null,
-        };
-      }
-
-      if (onSnapshotSaved) {
-        await onSnapshotSaved(snapshot);
-      }
-
-      return {
-        status: 'collected',
-        eligibility,
-        snapshot,
-        source,
-        timelineDegraded: snapshot.timeline === null,
-      };
+      return { ourPuuid, matches };
     },
 
     async handleGameflowPhase(phase: GameflowPhase): Promise<CollectResult | null> {

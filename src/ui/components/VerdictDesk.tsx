@@ -1,4 +1,5 @@
 import { useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import type { RecentMatchSummary } from '../../lcu';
 import type { AppConfig, ArbitrationDecision, MatchSnapshot } from '../../shared';
 import { formatYuan, ROLE_LABELS, SCENARIOS, scoreBand } from '../mock/adapter';
 import type { ActiveRound, LockedRoundRecord } from '../runtime/session';
@@ -10,6 +11,12 @@ interface Props {
   selectedIndex: number | null;
   consecutiveLosses: number;
   intakeError: string;
+  nativeMode: boolean;
+  recentMatches: RecentMatchSummary[];
+  historyLoading: boolean;
+  lastSnapshot: MatchSnapshot | null;
+  onLoadRecentHistory: () => void | Promise<void>;
+  onCollectHistoryMatch: (gameId: string) => void | Promise<void>;
   onStartScenario: (id: string) => void;
   onImportSnapshot: (snapshot: MatchSnapshot, label: string) => void;
   onDecision: (decision: ArbitrationDecision) => void;
@@ -23,6 +30,12 @@ export function VerdictDesk({
   selectedIndex,
   consecutiveLosses,
   intakeError,
+  nativeMode,
+  recentMatches,
+  historyLoading,
+  lastSnapshot,
+  onLoadRecentHistory,
+  onCollectHistoryMatch,
   onStartScenario,
   onImportSnapshot,
   onDecision,
@@ -30,6 +43,7 @@ export function VerdictDesk({
 }: Props) {
   const [exemptId, setExemptId] = useState('');
   const [fileError, setFileError] = useState('');
+  const [selectedHistoryId, setSelectedHistoryId] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const arbitrating = Boolean(round && !round.card && round.draft.request);
@@ -107,10 +121,83 @@ export function VerdictDesk({
           >
             导入 MatchSnapshot JSON（实算评分）
           </button>
+          <button
+            type="button"
+            className="btn btn--ghost btn--small"
+            onClick={() => void onLoadRecentHistory()}
+            disabled={historyLoading}
+            title={nativeMode ? '纯只读拉取客户端最近 10 场历史对局' : '需在 Windows 桌面端连接国服大厅使用'}
+          >
+            {historyLoading ? '读取历史对局中…' : '读取客户端历史对局'}
+          </button>
+          {lastSnapshot && (
+            <button
+              type="button"
+              className="btn btn--ghost btn--small"
+              onClick={() => {
+                const anonymized: MatchSnapshot = {
+                  ...lastSnapshot,
+                  players: lastSnapshot.players.map((p, i) => {
+                    const roleKey = p.role ?? 'UNKNOWN';
+                    const roleLabel = p.role ? ROLE_LABELS[p.role] : '未知分路';
+                    return {
+                      ...p,
+                      playerId: `player-${p.teamId}-${roleKey.toLowerCase()}-${i + 1}`,
+                      displayName: `${p.teamId === lastSnapshot.ourTeamId ? '我方' : '敌方'}${roleLabel}`,
+                    };
+                  }),
+                };
+                const blob = new Blob([JSON.stringify(anonymized, null, 2)], { type: 'application/json' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `${lastSnapshot.matchId}-anonymized.json`;
+                a.click();
+                URL.revokeObjectURL(url);
+              }}
+            >
+              导出脱敏 JSON（供 T07 校准）
+            </button>
+          )}
           <span className="desk__importhint">
             经过 T02 五排过滤 → T03 五路对位评分与坐标脱节检测 → T04 账单状态机
           </span>
         </div>
+        {recentMatches.length > 0 && (
+          <div className="desk__import" style={{ marginTop: 8 }}>
+            <select
+              value={selectedHistoryId || recentMatches[0]?.gameId || ''}
+              onChange={(e) => setSelectedHistoryId(e.target.value)}
+              aria-label="选择历史对局"
+              style={{ padding: '6px 10px', borderRadius: 6, minWidth: 280 }}
+            >
+              {recentMatches.map((m) => {
+                const mins = Math.round(m.durationMs / 60_000);
+                const tag = m.won === null ? '未知' : m.won ? '胜' : '负';
+                const dt = m.gameCreationMs ? new Date(m.gameCreationMs).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
+                return (
+                  <option key={m.gameId} value={m.gameId}>
+                    [{tag}] {m.gameMode} · {mins}分钟 · {dt} (#{m.gameId})
+                  </option>
+                );
+              })}
+            </select>
+            <button
+              type="button"
+              className="btn btn--gold btn--small"
+              disabled={historyLoading}
+              onClick={() => {
+                const targetId = selectedHistoryId || recentMatches[0]?.gameId;
+                if (targetId) {
+                  setExemptId('');
+                  void onCollectHistoryMatch(targetId);
+                }
+              }}
+            >
+              载入该历史五排实算
+            </button>
+          </div>
+        )}
         {(fileError || intakeError) && (
           <p className="errors" role="alert" style={{ marginBottom: 10 }}>
             {fileError || intakeError}

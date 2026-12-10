@@ -20,11 +20,14 @@ export {
 export {
   assertReadOnlyLcuPath,
   createReadOnlyCollector,
+  type CollectHistoricalOptions,
   type CollectResult,
   type CollectorOptions,
   type GameflowPhase,
   type LcuReadOnlyClient,
   type ReadOnlyMatchCollector,
+  type RecentMatchListResult,
+  type RecentMatchSummary,
   type SgpReadOnlyClient,
 } from './collector';
 // 注意：windows-probe.ts 含 Node 依赖，不从此入口导出以保持浏览器打包纯净。
