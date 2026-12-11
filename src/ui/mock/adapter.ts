@@ -190,6 +190,8 @@ export function buildScoredMatch(scenario: DemoScenario, features: DemoFeatures)
   const scores: PlayerScore[] = ROLES.map((role, index) => ({
     ...ref(index),
     role,
+    champion: match.players[index]?.champion,
+    reasons: ['演练评分'],
     normalizedScore: scenario.scores[index] ?? 100,
     hasImmunity: features.highlightImmunity && scenario.immune.includes(index),
     isolatedDeathAtMs: scenario.isolatedIndex === index ? 1_880_000 : null,

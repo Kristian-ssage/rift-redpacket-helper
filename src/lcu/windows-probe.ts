@@ -1,3 +1,5 @@
+import { anonymizeMatchSnapshot } from './anonymize';
+
 /**
  * T02 · Windows 国服 LCU 纯只读探针（仅 Node / 桌面脚本环境使用，不被浏览器打包）。
  *
@@ -158,6 +160,6 @@ export async function saveAnonymizedSnapshot(
   await mkdir(outputDir, { recursive: true });
   const safeId = snapshot.matchId.replace(/[^a-zA-Z0-9_-]/g, '_');
   const filePath = path.join(outputDir, `${safeId}.json`);
-  await writeFile(filePath, `${JSON.stringify(snapshot, null, 2)}\n`, 'utf8');
+  await writeFile(filePath, `${JSON.stringify(anonymizeMatchSnapshot(snapshot), null, 2)}\n`, 'utf8');
   return filePath;
 }

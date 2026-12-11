@@ -24,6 +24,7 @@ export interface TimelineAnalysisOptions {
 
 export interface TimelineAnalysis {
   immuneParticipantIds: Set<number>;
+  uncertainImmuneParticipantIds: Set<number>;
   isolatedDeathByParticipantId: Map<number, number>;
   highlights: MatchHighlight[];
 }
@@ -67,6 +68,7 @@ export function interpolateParticipantPosition(
   frames: TimelineFrame[],
   participantId: number,
   timestampMs: number,
+  legacy = false,
 ): MapPosition | null {
   if (frames.length === 0) return null;
   const { prev, next } = findBracketingFrames(frames, timestampMs);
@@ -74,6 +76,7 @@ export function interpolateParticipantPosition(
   const pNext = next ? findParticipantFrame(next, participantId)?.position ?? null : null;
 
   if (prev && next && pPrev && pNext) {
+    if (!legacy && next.timestampMs - prev.timestampMs > 75_000) return null;
     if (next.timestampMs === prev.timestampMs) return { x: pPrev.x, y: pPrev.y };
     const ratio = (timestampMs - prev.timestampMs) / (next.timestampMs - prev.timestampMs);
     return {
@@ -81,12 +84,38 @@ export function interpolateParticipantPosition(
       y: pPrev.y + (pNext.y - pPrev.y) * ratio,
     };
   }
-  if (prev && pPrev && timestampMs - prev.timestampMs <= MAX_FRAME_GAP_FOR_CLAMP_MS) {
+  const maxExtrapolation = legacy ? MAX_FRAME_GAP_FOR_CLAMP_MS : 35_000;
+  if (prev && pPrev && timestampMs - prev.timestampMs <= maxExtrapolation) {
     return { x: pPrev.x, y: pPrev.y };
   }
-  if (next && pNext && next.timestampMs - timestampMs <= MAX_FRAME_GAP_FOR_CLAMP_MS) {
+  if (next && pNext && next.timestampMs - timestampMs <= maxExtrapolation) {
     return { x: pNext.x, y: pNext.y };
   }
+  return null;
+}
+
+function strictAliveAt(
+  timeline: TimelineData, participantId: number, timestampMs: number,
+): boolean | null {
+  const { prev, next } = findBracketingFrames(timeline.frames, timestampMs);
+  const bracketing = prev && next && next.timestampMs - prev.timestampMs <= 75_000;
+  const before = prev && (bracketing || timestampMs - prev.timestampMs <= 35_000)
+    ? findParticipantFrame(prev, participantId)?.alive ?? null : null;
+  const after = next && (bracketing || next.timestampMs - timestampMs <= 35_000)
+    ? findParticipantFrame(next, participantId)?.alive ?? null : null;
+  if (prev?.timestampMs === timestampMs && before !== null) return before;
+
+  const lastDeath = timeline.events.reduce((latest, event) =>
+    event.type === 'championKill' && event.victimId === participantId && event.timestampMs <= timestampMs
+      ? Math.max(latest, event.timestampMs) : latest, -Infinity);
+  // An observed alive frame after the last death proves the player has already respawned.
+  if (before === true && prev && lastDeath < prev.timestampMs) return true;
+  if (before === false && after === false) return false;
+  if (before === null && after === null) {
+    return lastDeath === -Infinity ? true : null;
+  }
+
+  // With an unresolved state transition around the event, do not use it as evidence of isolation.
   return null;
 }
 
@@ -94,8 +123,9 @@ export function isParticipantAliveAt(
   timeline: TimelineData,
   participantId: number,
   timestampMs: number,
+  legacy = false,
 ): boolean {
-  // 若该队友刚在 25 秒内阵亡（且无更新帧显示复活），视为未存活。
+  if (!legacy) return strictAliveAt(timeline, participantId, timestampMs) ?? true;
   const recentDeath = timeline.events.some(
     (event) =>
       event.type === 'championKill' &&
@@ -106,7 +136,6 @@ export function isParticipantAliveAt(
   const { prev, next } = findBracketingFrames(timeline.frames, timestampMs);
   const prevAlive = prev ? findParticipantFrame(prev, participantId)?.alive ?? null : null;
   const nextAlive = next ? findParticipantFrame(next, participantId)?.alive ?? null : null;
-
   if (prevAlive === false && nextAlive === false) return false;
   if (recentDeath && nextAlive !== true) return false;
   if (prevAlive === false && nextAlive === null) return false;
@@ -118,33 +147,37 @@ export function interpolateTeamGold(
   match: MatchSnapshot,
   teamId: TeamId,
   timestampMs: number,
+  legacy = false,
 ): number | null {
+  if (!legacy && match.players.some((p) => p.teamId === teamId && p.participantIdKnown === false)) return null;
   const frames = match.timeline?.frames;
   if (!frames || frames.length === 0) return null;
   const teamIds = new Set(
     match.players.filter((player) => player.teamId === teamId).map((player) => player.participantId),
   );
+  if (!legacy && teamIds.size !== 5) return null;
   const sumFrame = (frame: TimelineFrame): number | null => {
     let total = 0;
-    let count = 0;
+    const seen = new Set<number>();
     for (const p of frame.participants) {
       if (!teamIds.has(p.participantId)) continue;
-      if (p.totalGold === null) return null;
+      if (p.totalGold === null || (!legacy && (!Number.isFinite(p.totalGold) || p.totalGold < 0 || seen.has(p.participantId)))) return null;
       total += p.totalGold;
-      count += 1;
+      seen.add(p.participantId);
     }
-    return count > 0 ? total : null;
+    return (legacy ? seen.size > 0 : seen.size === 5) ? total : null;
   };
 
   const { prev, next } = findBracketingFrames(frames, timestampMs);
   const gPrev = prev ? sumFrame(prev) : null;
   const gNext = next ? sumFrame(next) : null;
   if (prev && next && gPrev !== null && gNext !== null) {
+    if (!legacy && next.timestampMs - prev.timestampMs > 75_000) return null;
     if (next.timestampMs === prev.timestampMs) return gPrev;
     const ratio = (timestampMs - prev.timestampMs) / (next.timestampMs - prev.timestampMs);
     return gPrev + (gNext - gPrev) * ratio;
   }
-  return gPrev ?? gNext;
+  return legacy ? gPrev ?? gNext : null;
 }
 
 export function getLatestExperienceByParticipant(
@@ -176,13 +209,15 @@ function distance(a: MapPosition, b: MapPosition): number {
 export function analyzeTimeline(
   match: MatchSnapshot,
   options: TimelineAnalysisOptions = {},
+  legacy = false,
 ): TimelineAnalysis {
   const immuneParticipantIds = new Set<number>();
+  const uncertainImmuneParticipantIds = new Set<number>();
   const isolatedDeathByParticipantId = new Map<number, number>();
   const highlights: MatchHighlight[] = [];
   const timeline = match.timeline;
   if (!timeline) {
-    return { immuneParticipantIds, isolatedDeathByParticipantId, highlights };
+    return { immuneParticipantIds, uncertainImmuneParticipantIds, isolatedDeathByParticipantId, highlights };
   }
 
   const highlightImmunity = options.highlightImmunity ?? true;
@@ -191,7 +226,8 @@ export function analyzeTimeline(
   const consequenceWindowMs =
     options.isolatedDeathConsequenceWindowMs ?? ISOLATED_DEATH_CONSEQUENCE_WINDOW_MS;
 
-  const ourPlayers = match.players.filter((player) => player.teamId === match.ourTeamId);
+  const ourPlayers = match.players.filter((player) =>
+    player.teamId === match.ourTeamId && player.participantIdKnown !== false);
   const ourIds = new Set(ourPlayers.map((player) => player.participantId));
   const enemyTeamId: TeamId = match.ourTeamId === 100 ? 200 : 100;
   const nameOf = (participantId: number): string =>
@@ -212,20 +248,32 @@ export function analyzeTimeline(
         event.type === 'epicMonsterKill' &&
         event.teamId === match.ourTeamId &&
         (event.monster === 'baron' || event.monster === 'elderDragon') &&
-        event.stolen === true &&
-        event.killerId !== null &&
-        ourIds.has(event.killerId)
+        (event.stolen === true || (!legacy && event.stolen == null))
       ) {
-        const ourGold = interpolateTeamGold(match, match.ourTeamId, event.timestampMs);
-        const enemyGold = interpolateTeamGold(match, enemyTeamId, event.timestampMs);
-        // 严格按 PRD：团队经济落后时抢下大龙/远古龙才触发免死金牌。
-        if (ourGold !== null && enemyGold !== null && ourGold < enemyGold) {
-          immuneParticipantIds.add(event.killerId);
-          const monsterName = event.monster === 'baron' ? '大龙' : '远古龙';
-          highlights.push({
-            timestampMs: event.timestampMs,
-            description: `${formatMatchClock(event.timestampMs)} ${nameOf(event.killerId)} 团队经济落后时抢下${monsterName}，触发高光免死金牌`,
-          });
+        const ourGold = interpolateTeamGold(match, match.ourTeamId, event.timestampMs, legacy);
+        const enemyGold = interpolateTeamGold(match, enemyTeamId, event.timestampMs, legacy);
+        const behind = ourGold === null || enemyGold === null ? null : ourGold < enemyGold;
+        if (event.killerId !== null && ourIds.has(event.killerId)) {
+          if (!legacy && behind !== false && (event.stolen === true ? behind === null :
+              match.players.find((p) => p.participantId === event.killerId)?.stats.challenges?.objectivesStolen !== 0)) {
+            uncertainImmuneParticipantIds.add(event.killerId);
+          }
+          if (event.stolen === true && behind === true) {
+            immuneParticipantIds.add(event.killerId);
+            const monsterName = event.monster === 'baron' ? '大龙' : '远古龙';
+            highlights.push({
+              timestampMs: event.timestampMs,
+              description: `${formatMatchClock(event.timestampMs)} ${nameOf(event.killerId)} 团队经济落后时抢下${monsterName}，触发高光免死金牌`,
+            });
+          }
+        } else if (!legacy && event.killerId === null && behind !== false) {
+          const assists = new Set(event.assistingParticipantIds ?? []);
+          const eligible = ourPlayers.filter((p) => p.stats.challenges?.objectivesStolen !== 0);
+          const positiveStealers = eligible.filter((p) =>
+            typeof p.stats.challenges?.objectivesStolen === 'number' && p.stats.challenges.objectivesStolen > 0);
+          const nonAssist = eligible.filter((p) => !assists.has(p.participantId));
+          const targets = positiveStealers.length > 0 ? positiveStealers : nonAssist.length > 0 ? nonAssist : eligible;
+          for (const candidate of targets) uncertainImmuneParticipantIds.add(candidate.participantId);
         }
       }
     }
@@ -243,7 +291,7 @@ export function analyzeTimeline(
     if (
       event.type === 'epicMonsterKill' &&
       event.monster === 'baron' &&
-      event.teamId !== match.ourTeamId
+      (legacy ? event.teamId !== match.ourTeamId : event.teamId === enemyTeamId)
     ) {
       consequences.push({ timestampMs: event.timestampMs, label: '丢失大龙' });
     } else if (
@@ -255,7 +303,7 @@ export function analyzeTimeline(
       consequences.push({ timestampMs: event.timestampMs, label: '基地爆炸' });
     }
   }
-  if (!hasExplicitOurNexus) {
+  if (legacy && !hasExplicitOurNexus) {
     for (const event of timeline.events) {
       if (
         event.type === 'gameEnd' &&
@@ -269,6 +317,7 @@ export function analyzeTimeline(
 
   const allKills = timeline.events.filter((event) => event.type === 'championKill');
   const ourKills = allKills.filter((event) => ourIds.has(event.victimId));
+  const recordedUnverified = new Set<string>();
 
   for (const consequence of consequences) {
     const windowStart = Math.max(minTs, consequence.timestampMs - consequenceWindowMs);
@@ -280,7 +329,20 @@ export function analyzeTimeline(
       .sort((a, b) => a.timestampMs - b.timestampMs);
 
     const firstDeath = deathsInWindow[0];
-    if (!firstDeath || !firstDeath.position) continue;
+    if (!firstDeath) continue;
+    const recordUnverified = () => {
+      const key = `${firstDeath.victimId}:${firstDeath.timestampMs}`;
+      if (legacy || recordedUnverified.has(key)) return;
+      recordedUnverified.add(key);
+      highlights.push({
+        timestampMs: firstDeath.timestampMs,
+        description: `${formatMatchClock(firstDeath.timestampMs)} ${nameOf(firstDeath.victimId)} 阵亡，脱节证据不足`,
+      });
+    };
+    if (!firstDeath.position) {
+      recordUnverified();
+      continue;
+    }
 
     // 防误伤 1：正面团灭或队友几乎同时倒下（<= 5s）不属于「率先阵亡」。
     const simultaneousAllyDeath = deathsInWindow.some(
@@ -308,25 +370,23 @@ export function analyzeTimeline(
     if (allyParticipated) continue;
 
     // 坐标距离检查：阵亡瞬间周围 threshold 内不能有任何存活队友（周围 0 队友）。
-    let anyAliveAllyNearby = false;
-    let comparableAliveAllies = 0;
-    for (const ally of ourPlayers) {
-      if (ally.participantId === firstDeath.victimId) continue;
-      if (!isParticipantAliveAt(timeline, ally.participantId, firstDeath.timestampMs)) continue;
-      const allyPos = interpolateParticipantPosition(
-        timeline.frames,
-        ally.participantId,
-        firstDeath.timestampMs,
-      );
-      if (!allyPos) continue;
-      comparableAliveAllies += 1;
-      if (distance(allyPos, firstDeath.position) <= isolatedDistance) {
-        anyAliveAllyNearby = true;
-        break;
-      }
+    const allies = ourPlayers.filter((p) => p.participantId !== firstDeath.victimId);
+    const observations = allies.map((ally) => ({
+      alive: legacy ? isParticipantAliveAt(timeline, ally.participantId, firstDeath.timestampMs, true) :
+        strictAliveAt(timeline, ally.participantId, firstDeath.timestampMs),
+      position: interpolateParticipantPosition(
+        timeline.frames, ally.participantId, firstDeath.timestampMs, legacy,
+      ),
+    }));
+    const reliable = legacy
+      ? observations.some((o) => o.alive && o.position)
+      : observations.length === 4 && observations.every((o) => o.position !== null && o.alive !== null);
+    if (!reliable) {
+      recordUnverified();
+      continue;
     }
-
-    if (!anyAliveAllyNearby && comparableAliveAllies > 0) {
+    if (!observations.some((o) => o.alive && o.position &&
+        distance(o.position, firstDeath.position!) <= isolatedDistance)) {
       if (!isolatedDeathByParticipantId.has(firstDeath.victimId)) {
         isolatedDeathByParticipantId.set(firstDeath.victimId, firstDeath.timestampMs);
         highlights.push({
@@ -337,6 +397,23 @@ export function analyzeTimeline(
     }
   }
 
+  for (const id of immuneParticipantIds) uncertainImmuneParticipantIds.delete(id);
   highlights.sort((a, b) => a.timestampMs - b.timestampMs);
-  return { immuneParticipantIds, isolatedDeathByParticipantId, highlights };
+  return { immuneParticipantIds, uncertainImmuneParticipantIds, isolatedDeathByParticipantId, highlights };
+}
+
+/** V2 first-phase comparison requires a real frame or two close frames around the target. */
+export function phaseEconomy(match: MatchSnapshot, participantId: number) {
+  const timestamp = match.durationMs < 14 * 60_000 ? match.durationMs / 2 : 14 * 60_000;
+  const { prev, next } = findBracketingFrames(match.timeline?.frames ?? [], timestamp);
+  const before = prev && findParticipantFrame(prev, participantId);
+  const after = next && findParticipantFrame(next, participantId);
+  if (!prev || !next || !before || !after || next.timestampMs - prev.timestampMs > 75_000) {
+    return { gold: null, xp: null };
+  }
+  const fraction = prev.timestampMs === next.timestampMs ? 0 :
+    (timestamp - prev.timestampMs) / (next.timestampMs - prev.timestampMs);
+  const value = (a: number | null, b: number | null) =>
+    a === null || b === null || !Number.isFinite(a) || !Number.isFinite(b) || a < 0 || b < 0 ? null : a + (b - a) * fraction;
+  return { gold: value(before.totalGold, after.totalGold), xp: value(before.experience, after.experience) };
 }

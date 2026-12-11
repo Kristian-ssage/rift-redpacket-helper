@@ -1,6 +1,6 @@
 import type { VerdictCard, VerdictKind } from '../../shared';
-import { formatYuan, OUR_PLAYERS, ROLE_LABELS } from '../mock/adapter';
-import { ROLES } from '../../shared';
+import { formatYuan, ROLE_LABELS } from '../mock/adapter';
+import { scoreBoardLines } from '../../notifier';
 
 const THEME: Record<VerdictKind, { tone: string; label: string }> = {
   peaceful: { tone: 'secondary', label: '太平 · 灰' },
@@ -12,54 +12,60 @@ const THEME: Record<VerdictKind, { tone: string; label: string }> = {
   manual: { tone: 'secondary', label: '手动 · 灰' },
 };
 
-const roleOf = (playerId: string): string => {
-  const index = OUR_PLAYERS.findIndex((player) => player.playerId === playerId);
-  return ROLE_LABELS[ROLES[index] ?? 'TOP'];
-};
-
 interface Props {
   card: VerdictCard | null;
+  deliveryNote?: string;
+  previewMode?: 'replay' | 'scenario';
 }
 
 /** 设计重点：像比赛记分票的 KOOK 最终卡，付款人 → 金额 → 收款人 是唯一视觉主角。 */
-export function TicketCard({ card }: Props) {
+export function TicketCard({ card, deliveryNote, previewMode }: Props) {
   if (!card) {
     return (
       <div className="ticket-empty" role="status">
-        <span className="ticket-empty__mark">NO CARD</span>
-        <h3>等待本局最终判决</h3>
-        <p>选择一局模拟赛况并锁定后，这里只会出现一张最终卡；不会先发初稿再改账。</p>
+        <p>等待本局最终判决</p>
       </div>
     );
   }
 
   const theme = THEME[card.kind];
+  const scoreBoard = card.scoreBoard ?? [];
+  const roleOf = (playerId: string) => {
+    const player = scoreBoard.find((p) => p.playerId === playerId);
+    return player && player.roleKnown !== false ? `${ROLE_LABELS[player.role]} · ` : '';
+  };
 
   return (
     <article className={`ticket ticket--${theme.tone}`} aria-label={`最终判决书：${card.title}`}>
       <div className="ticket__strip" aria-hidden="true" />
       <header className="ticket__head">
         <div>
-          <span className="ticket__brand">峡谷红包局 · 最终判决书</span>
+          <span className="ticket__brand">峡谷红包局 · {previewMode === 'scenario' ? '演练预览' : previewMode ? '复盘预览' : '最终判决书'}{card.algorithmVersion && ` · ${card.algorithmVersion.toUpperCase()}`}</span>
           <span className="ticket__theme">色条 {theme.label}</span>
         </div>
       </header>
 
       <div className="ticket__verdict">
         <h2>{card.title}</h2>
-        <span className={`ticket__result ${card.won ? 'is-win' : 'is-loss'}`}>{card.won ? 'WIN' : 'LOSE'}</span>
+        <span className={`ticket__result ${card.won ? 'is-win' : 'is-loss'}`}>{card.resultKnown === false ? '待核' : card.won ? 'WIN' : 'LOSE'}</span>
       </div>
       <p className="ticket__summary">{card.summary}</p>
       {card.exemptedPlayer && (
         <p className="ticket__exempt">豁免牌已用 · {card.exemptedPlayer.displayName} 移出付款组，奖池直接缩水</p>
       )}
 
-      <section className="ticket__evidence">
-        <h3>客观名场面证据链</h3>
+      {card.evidenceNotice && <p className="ticket__summary">{card.evidenceNotice}</p>}
+      {scoreBoard.length > 0 && <section className="ticket__evidence">
+        <h3>五人评分与依据</h3>
+        <ul>{scoreBoardLines(scoreBoard).map((line, index) =>
+          <li key={scoreBoard[index]!.playerId}>{line}</li>)}</ul>
+      </section>}
+      {card.highlights.length > 0 && <section className="ticket__evidence">
+        <h3>名场面</h3>
         <ol>
-          {card.highlights.map((item) => <li key={item.timestampMs}>{item.description}</li>)}
+          {card.highlights.map((item) => <li key={`${item.timestampMs}-${item.description}`}>{item.description}</li>)}
         </ol>
-      </section>
+      </section>}
 
       <div className="ticket__perforation" aria-hidden="true" />
 
@@ -76,7 +82,7 @@ export function TicketCard({ card }: Props) {
               <li className="payrow" key={`${payment.payer.playerId}-${index}`}>
                 <div className="payrow__payer">
                   <span className="payrow__at">@{payment.payer.displayName}</span>
-                  <small>{roleOf(payment.payer.playerId)} · 付款</small>
+                  <small>{roleOf(payment.payer.playerId)}付款</small>
                 </div>
                 <span className="payrow__arrow" aria-hidden="true">→</span>
                 <div className="payrow__amount">
@@ -101,9 +107,9 @@ export function TicketCard({ card }: Props) {
           <span>奖池合计 / POOL</span>
           <strong>¥ {formatYuan(card.totalPoolYuan)}</strong>
         </div>
-        <span className="ticket__seal">本局唯一最终卡 · 已锁定</span>
+        <span className="ticket__seal">{previewMode === 'scenario' ? '仅供演练' : previewMode ? '仅供复盘' : '已锁定'}</span>
       </footer>
-      <p className="ticket__stub">KOOK 官方 Bot CardMessage 推送仅模拟 · 未发送任何请求</p>
+      {deliveryNote && <p className="ticket__stub" role="status">{deliveryNote}</p>}
     </article>
   );
 }

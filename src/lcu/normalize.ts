@@ -1,3 +1,4 @@
+import { playerDisplayName } from '../shared';
 import type {
   MapPosition,
   MatchPlayer,
@@ -34,6 +35,19 @@ export interface RawLcuParticipant {
   timeCCingOthers?: number;
   totalHealsOnTeammates?: number;
   totalDamageShieldedOnTeammates?: number;
+  damageSelfMitigated?: number;
+  damageDealtToObjectives?: number;
+  wardsPlaced?: number;
+  wardsKilled?: number;
+  controlWardsBought?: number;
+  minionsKilled?: number;
+  neutralMinionsKilled?: number;
+  champLevel?: number;
+  timeDeadSeconds?: number;
+  turretKills?: number;
+  totalMinionsKilled?: number;
+  visionWardsBoughtInGame?: number;
+  totalTimeSpentDead?: number;
   leaver?: boolean;
   gameEndedInEarlySurrender?: boolean;
   challenges?: Record<string, unknown>;
@@ -65,12 +79,14 @@ export interface RawLcuMatch {
 
 export interface RawTimelineFrame {
   timestamp?: number;
+  events?: RawTimelineEvent[];
   participantFrames?: Record<string, {
     participantId?: number;
     position?: { x?: number; y?: number };
     totalGold?: number;
     xp?: number;
     alive?: boolean;
+    championStats?: { currentHealth?: number; health?: number };
   }>;
 }
 
@@ -110,14 +126,14 @@ function normalizeRole(raw: RawLcuParticipant): Role | null {
     raw.individualPosition,
     raw.timeline?.lane,
   ];
-  for (const item of candidates) {
+  for (const [index, item] of candidates.entries()) {
     if (typeof item !== 'string') continue;
     const upper = item.toUpperCase();
     if (upper === 'TOP') return 'TOP';
     if (upper === 'JUNGLE') return 'JUNGLE';
     if (upper === 'MIDDLE' || upper === 'MID') return 'MIDDLE';
     if (upper === 'BOTTOM' || upper === 'BOT') {
-      if (raw.timeline?.role?.toUpperCase().includes('SUPPORT')) return 'UTILITY';
+      if (index === 2 && raw.timeline?.role?.toUpperCase().includes('SUPPORT')) return 'UTILITY';
       return 'BOTTOM';
     }
     if (upper === 'UTILITY' || upper === 'SUPPORT') return 'UTILITY';
@@ -152,7 +168,7 @@ function normalizeMonster(
   if (sub === 'ELDER_DRAGON' || type === 'ELDER_DRAGON') return 'elderDragon';
   if (type === 'DRAGON') return 'dragon';
   if (type === 'RIFTHERALD') return 'herald';
-  if (type === 'HORDE') return 'voidGrub';
+  if (type === 'HORDE' || type === 'VOID_GRUB' || sub === 'VOID_GRUB') return 'voidGrub';
   return 'other';
 }
 
@@ -180,18 +196,21 @@ export function normalizeTimeline(
   const rawEvents: RawTimelineEvent[] = [...(raw.events ?? [])];
 
   for (const frame of rawFrames) {
-    const ts = numOrNull(frame.timestamp) ?? 0;
+    const ts = numOrNull(frame.timestamp);
+    if (ts === null || ts < 0) continue;
     const participants: TimelineParticipantFrame[] = [];
     if (frame.participantFrames && typeof frame.participantFrames === 'object') {
       for (const [key, item] of Object.entries(frame.participantFrames)) {
         const participantId = numOrNull(item.participantId) ?? Number(key);
         if (!Number.isFinite(participantId)) continue;
+        const health = [item.championStats?.currentHealth, item.championStats?.health]
+          .find((value) => typeof value === 'number' && Number.isFinite(value) && value >= 0);
         participants.push({
           participantId,
           position: normalizePos(item.position),
           totalGold: numOrNull(item.totalGold),
           experience: numOrNull(item.xp),
-          alive: typeof item.alive === 'boolean' ? item.alive : null,
+          alive: typeof item.alive === 'boolean' ? item.alive : health === undefined ? null : health > 0,
         });
       }
       participants.sort((a, b) => a.participantId - b.participantId);
@@ -205,9 +224,15 @@ export function normalizeTimeline(
   const events: TimelineEvent[] = [];
   let hasGameEnd = false;
 
+  const seen = new Set<string>();
   for (const event of rawEvents) {
     const ts = numOrNull(event.timestamp);
-    if (ts === null) continue;
+    if (ts === null || ts < 0 || ts > durationMs + 1000) continue;
+    const key = JSON.stringify([event.type, ts, event.killerId, event.victimId,
+      event.participantId, event.monsterType, event.monsterSubType, event.buildingType,
+      event.teamId, event.multiKillLength, event.laneType]);
+    if (seen.has(key)) continue;
+    seen.add(key);
     const type = (event.type ?? '').toUpperCase();
 
     if (type === 'CHAMPION_KILL' && typeof event.victimId === 'number') {
@@ -215,6 +240,8 @@ export function normalizeTimeline(
         type: 'championKill',
         timestampMs: ts,
         victimId: event.victimId,
+        ...(typeof event.killerId === 'number' && Number.isInteger(event.killerId) && event.killerId >= 0
+          ? {} : { killerIdKnown: false }),
         killerId: typeof event.killerId === 'number' && event.killerId > 0 ? event.killerId : null,
         assistingParticipantIds: Array.isArray(event.assistingParticipantIds)
           ? event.assistingParticipantIds.filter((id): id is number => typeof id === 'number')
@@ -238,12 +265,11 @@ export function normalizeTimeline(
     } else if (type === 'ELITE_MONSTER_KILL') {
       const killerId =
         typeof event.killerId === 'number' && event.killerId > 0 ? event.killerId : null;
-      const inferredTeam =
-        event.killerTeamId !== undefined
-          ? toTeamId(event.killerTeamId)
-          : killerId !== null
-            ? (teamByParticipantId.get(killerId) ?? 100)
-            : 100;
+      const reportedTeam = event.killerTeamId ?? event.teamId;
+      const inferredTeam = reportedTeam === 100 || reportedTeam === 200
+        ? reportedTeam
+        : killerId === null ? undefined : teamByParticipantId.get(killerId);
+      if (inferredTeam === undefined) continue;
       events.push({
         type: 'epicMonsterKill',
         timestampMs: ts,
@@ -255,7 +281,7 @@ export function normalizeTimeline(
           : null,
         stolen: typeof event.stolen === 'boolean' ? event.stolen : null,
       });
-    } else if (type === 'BUILDING_KILL') {
+    } else if (type === 'BUILDING_KILL' && (event.teamId === 100 || event.teamId === 200)) {
       const buildingRaw = (event.buildingType ?? '').toUpperCase();
       const building: 'turret' | 'inhibitor' | 'nexus' =
         buildingRaw.includes('INHIBITOR')
@@ -295,12 +321,162 @@ export function needsSgpFallback(raw: RawLcuMatch): boolean {
   const source = raw.info ?? raw;
   const participants = source.participants ?? [];
   if (participants.length < 10) return true;
-  const missingRole = participants.some((p) => normalizeRole(p) === null);
+  const missingRole = [100, 200].some((team) =>
+    new Set(participants.filter((p) => p.teamId === team)
+      .map(normalizeRole).filter(Boolean)).size !== 5);
   const missingChallenges = participants.every((p) => {
     const ch = p.challenges ?? (p.stats?.challenges as Record<string, unknown> | undefined);
     return !ch || Object.keys(ch).length === 0;
   });
   return missingRole || missingChallenges;
+}
+
+/** Enrich existing rows by identity, retaining the LCU timeline's participant IDs. */
+export function mergeMatchDetails(lcu: RawLcuMatch, sgp: RawLcuMatch): RawLcuMatch {
+  const original = lcu.info ?? lcu;
+  const extra = sgp.info ?? sgp;
+  const defined = <T extends object>(record: T): Partial<T> =>
+    Object.fromEntries(Object.entries(record).filter(([, value]) => value !== undefined && value !== null)) as Partial<T>;
+  if (!original.participants || original.participants.length < 10) return extra;
+  const ids = new Map(original.participantIdentities?.map(({ participantId, player }) => [participantId, player?.puuid]));
+  const enrich = new Map(extra.participants?.filter((p) => p.puuid).map((p) => [p.puuid, p]));
+  const participants = original.participants.map((row) => {
+    const supplemental = enrich.get(row.puuid ?? ids.get(row.participantId));
+    if (!supplemental || supplemental.teamId !== row.teamId) return row;
+    // Prefer an explicit SGP teamPosition to an inferred/duplicate legacy lane.
+    return {
+      ...defined(row), ...defined(supplemental), participantId: row.participantId,
+      stats: { ...defined(row.stats ?? {}), ...defined(supplemental.stats ?? {}) },
+      challenges: {
+        ...defined(normalizeChallenges(row.challenges ?? row.stats?.challenges) ?? {}),
+        ...defined(normalizeChallenges(supplemental.challenges ?? supplemental.stats?.challenges) ?? {}),
+      },
+    };
+  });
+  return {
+    ...defined(original), ...defined(extra), participants,
+    participantIdentities: original.participantIdentities,
+  };
+}
+
+const EPIC_WEIGHTS = { baron: 2, elderDragon: 2, dragon: 1.2, herald: 1.2, voidGrub: 0.45, other: 0 };
+const EPIC_CHALLENGES = {
+  baronTakedowns: 2, elderDragonTakedowns: 2, dragonTakedowns: 1.2,
+  riftHeraldTakedowns: 1.2, voidMonsterKill: 0.45,
+} as const;
+
+type EpicCategory = 'baron' | 'elderDragon' | 'dragon' | 'herald' | 'voidGrub';
+const EPIC_CHALLENGE_TO_CATEGORY: Record<keyof typeof EPIC_CHALLENGES, EpicCategory> = {
+  baronTakedowns: 'baron',
+  elderDragonTakedowns: 'elderDragon',
+  dragonTakedowns: 'dragon',
+  riftHeraldTakedowns: 'herald',
+  voidMonsterKill: 'voidGrub',
+};
+
+function timelineEpicParticipation(timeline: TimelineData, teamById: Map<number, TeamId>) {
+  const byParticipant = new Map<number, number>();
+  const byParticipantCategory = new Map<number, Partial<Record<EpicCategory, { count: number; weight: number }>>>();
+  let opportunities = 0;
+  let opportunityCount = 0;
+  let unverified = false;
+  let verifiedCount = 0;
+  type EpicEvent = Extract<TimelineEvent, { type: 'epicMonsterKill' }>;
+  let grubs: EpicEvent[] = [];
+  const add = (event: EpicEvent, weight: number) => {
+    opportunities += weight;
+    const category = event.monster as EpicCategory;
+    for (const id of new Set([event.killerId, ...(event.assistingParticipantIds ?? [])])) {
+      if (id !== null) {
+        byParticipant.set(id, (byParticipant.get(id) ?? 0) + weight);
+        const map = byParticipantCategory.get(id) ?? {};
+        const prev = map[category] ?? { count: 0, weight: 0 };
+        map[category] = { count: prev.count + 1, weight: prev.weight + weight };
+        byParticipantCategory.set(id, map);
+      }
+    }
+  };
+  const finishWave = () => {
+    const perGrub = Math.min(EPIC_WEIGHTS.voidGrub, 0.9 / Math.max(1, grubs.length));
+    if (grubs.length) opportunityCount++;
+    for (const event of grubs) add(event, perGrub);
+    grubs = [];
+  };
+  for (const event of timeline.events) {
+    if (event.type !== 'epicMonsterKill' || event.monster === 'other') continue;
+    if (event.killerId === null || teamById.get(event.killerId) !== event.teamId ||
+        event.assistingParticipantIds === null ||
+        event.assistingParticipantIds.some((id) => teamById.get(id) !== event.teamId)) {
+      unverified = true;
+      continue;
+    }
+    verifiedCount++;
+    if (event.monster === 'voidGrub') {
+      if (grubs.length && event.timestampMs - grubs[0]!.timestampMs > 90_000) finishWave();
+      grubs.push(event);
+    } else {
+      opportunityCount++;
+      add(event, EPIC_WEIGHTS[event.monster]);
+    }
+  }
+  finishWave();
+  return { opportunities, opportunityCount, byParticipant, byParticipantCategory, unverified, verifiedCount };
+}
+
+const KDA_FIELDS = ['kills', 'deaths', 'assists'] as const;
+
+/** A partial timeline must not turn an unknown counter into a confirmed zero. */
+function reconcileKda(players: MatchPlayer[], timeline: TimelineData) {
+  if (!players.some((p) => p.stats.missingKda?.length)) return;
+  const byId = new Map(players.filter((p) => p.participantIdKnown !== false).map((p) => [p.participantId, p]));
+  if (players.length !== 10 || byId.size !== 10) return;
+  const events = timeline.events.filter((e) => e.type === 'championKill');
+  if (!events.length) return;
+  const counts = new Map(players.map((p) => [p.participantId, { kills: 0, deaths: 0, assists: 0 }]));
+  const incompleteAssists = new Set<TeamId>();
+  for (const event of events) {
+    const victim = byId.get(event.victimId);
+    const killer = event.killerId === null ? null : byId.get(event.killerId);
+    if (!victim || event.killerIdKnown === false ||
+        (event.killerId !== null && (!killer || killer.teamId === victim.teamId))) return;
+    counts.get(event.victimId)!.deaths++;
+    if (!killer) continue;
+    counts.get(killer.participantId)!.kills++;
+    const assists = event.assistingParticipantIds;
+    if (!assists || assists.some((id) =>
+      id === killer.participantId || byId.get(id)?.teamId !== killer.teamId)) {
+      incompleteAssists.add(killer.teamId);
+      continue;
+    }
+    for (const id of new Set(assists)) counts.get(id)!.assists++;
+  }
+  const consistent = (p: MatchPlayer, field: (typeof KDA_FIELDS)[number]) =>
+    p.stats.missingKda?.includes(field) || p.stats[field] === counts.get(p.participantId)![field];
+
+  if (!players.every((p) => consistent(p, 'kills') && consistent(p, 'deaths'))) return;
+  const observed = players.map((player) => ({ teamId: player.teamId, missing: player.stats.missingKda ?? [] }));
+  for (const teamId of [100, 200] as const) {
+    const team = players.filter((p) => p.teamId === teamId);
+    if (!team.some((p) => !p.stats.missingKda?.includes('kills')) ||
+        !team.some((p) => !p.stats.missingKda?.includes('deaths'))) continue;
+    const opposing = observed.filter((p) => p.teamId !== teamId);
+    const canVerify = {
+      kills: opposing.every((p) => !p.missing.includes('deaths')),
+      deaths: opposing.every((p) => !p.missing.includes('kills')),
+      assists: !incompleteAssists.has(teamId) && team.every((p) => consistent(p, 'assists')),
+    };
+    for (const player of team) {
+      const { stats } = player;
+      const countsForPlayer = counts.get(player.participantId)!;
+      if (!stats.missingKda) continue;
+      stats.missingKda = stats.missingKda.filter((field) => {
+        if (!canVerify[field]) return true;
+        stats[field] = countsForPlayer[field];
+        return false;
+      });
+      if (!stats.missingKda.length) delete stats.missingKda;
+    }
+  }
 }
 
 /** 将 LCU 或 SGP 原始对局详情 + 可选时间轴转换为共享契约 MatchSnapshot。 */
@@ -312,60 +488,68 @@ export function normalizeMatchSnapshot(params: {
 }): MatchSnapshot {
   const source = params.rawMatch.info ?? params.rawMatch;
   const identityById = new Map<number, { puuid?: string; displayName?: string }>();
+  const idsByPuuid = new Map<string, Set<number>>();
   for (const item of source.participantIdentities ?? []) {
-    if (typeof item.participantId === 'number') {
-      identityById.set(item.participantId, {
-        puuid: item.player?.puuid,
-        displayName: item.player?.gameName || item.player?.summonerName,
-      });
+    const id = item.participantId;
+    if (typeof id !== 'number' || !Number.isInteger(id) || id <= 0) continue;
+    const puuid = item.player?.puuid;
+    if (puuid) {
+      const ids = idsByPuuid.get(puuid) ?? new Set<number>();
+      ids.add(id);
+      idsByPuuid.set(puuid, ids);
     }
+    identityById.set(id, { puuid, displayName: item.player?.gameName || item.player?.summonerName });
   }
 
   const rawParticipants = source.participants ?? [];
-  // 先统计两队总击杀，用于补齐 killParticipation
-  const teamKills: Record<TeamId, number> = { 100: 0, 200: 0 };
-  for (const p of rawParticipants) {
-    const tid = toTeamId(p.teamId);
-    const stats = p.stats ?? {};
-    const kills = numOrNull(p.kills ?? stats.kills) ?? 0;
-    teamKills[tid] += kills;
-  }
+  const providerIds = rawParticipants.map((p) => {
+    const explicit = p.participantId;
+    const validExplicit = typeof explicit === 'number' && Number.isInteger(explicit) && explicit > 0 ? explicit : null;
+    const matches = p.puuid ? idsByPuuid.get(p.puuid) : undefined;
+    if (validExplicit !== null) {
+      const identityPuuid = identityById.get(validExplicit)?.puuid;
+      if (p.puuid && identityPuuid && identityPuuid !== p.puuid) return null;
+      if (matches && (!matches.has(validExplicit) || matches.size > 1)) return null;
+      return validExplicit;
+    }
+    return matches?.size === 1 ? [...matches][0]! : null;
+  });
+  const idCounts = new Map<number, number>();
+  for (const id of providerIds) if (id !== null) idCounts.set(id, (idCounts.get(id) ?? 0) + 1);
 
   const teamByParticipantId = new Map<number, TeamId>();
   const players: MatchPlayer[] = rawParticipants.map((p, index) => {
-    const participantId = numOrNull(p.participantId) ?? index + 1;
+    const providerId = providerIds[index] ?? null;
+    const participantIdKnown = providerId !== null && idCounts.get(providerId) === 1;
+    // Negative IDs are local display keys and can never match a real timeline participant.
+    const participantId = participantIdKnown ? providerId : -(index + 1);
     const teamId = toTeamId(p.teamId);
-    teamByParticipantId.set(participantId, teamId);
-    const identity = identityById.get(participantId);
+    if (participantIdKnown) teamByParticipantId.set(participantId, teamId);
+    const identity = participantIdKnown ? identityById.get(participantId) : undefined;
     const stats = p.stats ?? {};
 
     const playerId = p.puuid || identity?.puuid || `participant-${participantId}`;
-    const displayName =
-      p.riotIdGameName || p.summonerName || identity?.displayName || `玩家${participantId}`;
+    const displayName = playerDisplayName(
+      p.riotIdGameName || p.summonerName || identity?.displayName || `玩家${index + 1}`,
+    );
 
-    const kills = numOrNull(p.kills ?? stats.kills) ?? 0;
-    const deaths = numOrNull(p.deaths ?? stats.deaths) ?? 0;
-    const assists = numOrNull(p.assists ?? stats.assists) ?? 0;
-    const challenges = normalizeChallenges(p.challenges ?? stats.challenges);
-    const rawKp =
-      typeof challenges?.killParticipation === 'number'
-        ? challenges.killParticipation
-        : teamKills[teamId] > 0
-          ? (kills + assists) / teamKills[teamId]
-          : null;
-
-    const epicFromChallenges =
-      (typeof challenges?.baronTakedowns === 'number' ? challenges.baronTakedowns : 0) +
-      (typeof challenges?.dragonTakedowns === 'number' ? challenges.dragonTakedowns : 0) +
-      (typeof challenges?.riftHeraldTakedowns === 'number' ? challenges.riftHeraldTakedowns : 0) +
-      (typeof challenges?.voidMonsterKill === 'number' ? challenges.voidMonsterKill : 0);
-
-    const hasEpicChallenge =
-      challenges !== null &&
-      ('baronTakedowns' in challenges ||
-        'dragonTakedowns' in challenges ||
-        'riftHeraldTakedowns' in challenges ||
-        'voidMonsterKill' in challenges);
+    const stat = (key: keyof RawLcuParticipant, ...aliases: (keyof RawLcuParticipant)[]) => {
+      for (const name of [key, ...aliases]) {
+        const value = numOrNull(p[name]) ?? numOrNull(stats[name]);
+        if (value !== null && value >= 0) return value;
+      }
+      return null;
+    };
+    const missingKda = KDA_FIELDS.filter((key) => stat(key) === null);
+    const kills = stat('kills') ?? 0;
+    const deaths = stat('deaths') ?? 0;
+    const assists = stat('assists') ?? 0;
+    const challenges = normalizeChallenges({
+      ...normalizeChallenges(stats.challenges), ...normalizeChallenges(p.challenges),
+    });
+    const epicValues = Object.entries(EPIC_CHALLENGES)
+      .flatMap(([key, weight]) => typeof challenges?.[key] === 'number'
+        ? [(challenges[key] as number) * weight] : []);
 
     const afkFlag =
       typeof p.leaver === 'boolean'
@@ -378,6 +562,7 @@ export function normalizeMatchSnapshot(params: {
       playerId,
       displayName,
       participantId,
+      participantIdKnown,
       teamId,
       role: normalizeRole(p),
       champion: p.championName || (p.championId ? `Champion#${p.championId}` : 'Unknown'),
@@ -386,20 +571,28 @@ export function normalizeMatchSnapshot(params: {
         kills,
         deaths,
         assists,
-        damageToChampions: numOrNull(
-          p.totalDamageDealtToChampions ?? stats.totalDamageDealtToChampions,
-        ),
-        damageTaken: numOrNull(p.totalDamageTaken ?? stats.totalDamageTaken),
-        turretDamage: numOrNull(p.damageDealtToTurrets ?? stats.damageDealtToTurrets),
-        goldEarned: numOrNull(p.goldEarned ?? stats.goldEarned),
-        visionScore: numOrNull(p.visionScore ?? stats.visionScore),
-        crowdControlSeconds: numOrNull(p.timeCCingOthers ?? stats.timeCCingOthers),
-        allyHealing: numOrNull(p.totalHealsOnTeammates ?? stats.totalHealsOnTeammates),
-        allyShielding: numOrNull(
-          p.totalDamageShieldedOnTeammates ?? stats.totalDamageShieldedOnTeammates,
-        ),
-        killParticipation: rawKp !== null ? Math.min(1, Math.max(0, rawKp)) : null,
-        epicMonsterParticipation: hasEpicChallenge ? epicFromChallenges : null,
+        ...(missingKda.length > 0 ? { missingKda } : {}),
+        damageToChampions: stat('totalDamageDealtToChampions'),
+        damageTaken: stat('totalDamageTaken'),
+        turretDamage: stat('damageDealtToTurrets'),
+        goldEarned: stat('goldEarned'),
+        visionScore: stat('visionScore'),
+        crowdControlSeconds: stat('timeCCingOthers'),
+        allyHealing: stat('totalHealsOnTeammates'),
+        allyShielding: stat('totalDamageShieldedOnTeammates'),
+        damageSelfMitigated: stat('damageSelfMitigated'),
+        damageDealtToObjectives: stat('damageDealtToObjectives'),
+        wardsPlaced: stat('wardsPlaced'),
+        wardsKilled: stat('wardsKilled'),
+        controlWardsBought: stat('controlWardsBought', 'visionWardsBoughtInGame'),
+        minionsKilled: stat('minionsKilled', 'totalMinionsKilled'),
+        neutralMinionsKilled: stat('neutralMinionsKilled'),
+        champLevel: stat('champLevel'),
+        timeDeadSeconds: stat('timeDeadSeconds', 'totalTimeSpentDead'),
+        turretKills: stat('turretKills'),
+        killParticipation: null,
+        epicMonsterParticipation: epicValues.length > 0 ? epicValues.reduce((a, b) => a + b, 0) : null,
+        ...(epicValues.length > 0 ? { epicMonsterSource: 'challenges' as const } : {}),
         challenges,
       },
     };
@@ -409,9 +602,17 @@ export function normalizeMatchSnapshot(params: {
   // LCU gameDuration 通常为秒（< 100_000），若为毫秒则直接使用
   const durationMs = rawDuration > 100_000 ? rawDuration : rawDuration * 1000;
 
-  const winningTeamEntry = (source.teams ?? []).find(
-    (team) => team.win === 'Win' || team.win === true,
+  const winningTeams = (source.teams ?? []).filter(
+    (team) => (team.teamId === 100 || team.teamId === 200) &&
+      (team.win === 'Win' || team.win === true),
   );
+  const rawTimelineEnd = [
+    ...(params.rawTimeline?.events ?? []),
+    ...(params.rawTimeline?.info?.frames ?? params.rawTimeline?.frames ?? []).flatMap(f => f.events ?? []),
+  ].reverse().find(event => event.type === 'GAME_END' &&
+    (event.winningTeam === 100 || event.winningTeam === 200));
+  const winningTeamEntry = winningTeams.length === 1 ? winningTeams[0] :
+    rawTimelineEnd ? { teamId: rawTimelineEnd.winningTeam } : undefined;
   const winningTeamId: TeamId = winningTeamEntry ? toTeamId(winningTeamEntry.teamId) : 100;
 
   // 推断我方阵营：优先用大厅缓存的 premadePlayerIds 或当前玩家 puuid
@@ -419,26 +620,91 @@ export function normalizeMatchSnapshot(params: {
   const ourMember =
     players.find((p) => params.ourPuuid && p.playerId === params.ourPuuid) ??
     players.find((p) => premadeSet.has(p.playerId));
+  const premadeTeams = new Set(players.filter((p) => premadeSet.has(p.playerId)).map(p => p.teamId));
+  const ourTeamKnown = Boolean(ourMember && rawParticipants.every((p) => p.teamId === 100 || p.teamId === 200) &&
+    premadeTeams.size <= 1 &&
+    (premadeTeams.size === 0 || premadeTeams.has(ourMember.teamId)));
   const ourTeamId: TeamId = ourMember?.teamId ?? 100;
 
-  const endedAtMs =
-    numOrNull(source.gameEndTimestamp) ??
-    ((numOrNull(source.gameCreation) ?? Date.now()) + durationMs);
+  const creation = numOrNull(source.gameCreation);
+  const end = numOrNull(source.gameEndTimestamp) ?? (creation === null ? null : creation + durationMs);
+  const endedAtKnown = end !== null && end > 0 && end <= 8.64e15;
+  const endedAtMs = endedAtKnown ? end : Date.now();
 
   const matchId = String(source.matchId ?? source.gameId ?? `match-${endedAtMs}`);
   const timeline = params.rawTimeline
     ? normalizeTimeline(params.rawTimeline, durationMs, winningTeamId, teamByParticipantId)
     : null;
 
+  if (timeline) {
+    reconcileKda(players, timeline);
+    const epic = timelineEpicParticipation(timeline, teamByParticipantId);
+    const timelineContradictsChallenges = players.some((player) => {
+      if (player.participantIdKnown === false) return false;
+      const ch = player.stats.challenges;
+      if (!ch) return false;
+      const tlCats = epic.byParticipantCategory.get(player.participantId);
+      return (Object.keys(EPIC_CHALLENGES) as (keyof typeof EPIC_CHALLENGES)[]).some((key) => {
+        const chCount = ch[key];
+        if (typeof chCount !== 'number' || !Number.isFinite(chCount) || chCount <= 0) return false;
+        const tlCount = tlCats?.[EPIC_CHALLENGE_TO_CATEGORY[key]]?.count ?? 0;
+        return chCount > tlCount;
+      });
+    });
+    for (const player of players) {
+      const { stats } = player;
+      if (player.participantIdKnown === false) continue;
+      if (epic.unverified || timelineContradictsChallenges) stats.epicMonsterParticipationComplete = false;
+      if (timelineContradictsChallenges) {
+        const tlCats = epic.byParticipantCategory.get(player.participantId);
+        let merged = 0;
+        let hasAny = stats.epicMonsterParticipation !== null || epic.verifiedCount > 0;
+        for (const [key, unitWeight] of Object.entries(EPIC_CHALLENGES) as [keyof typeof EPIC_CHALLENGES, number][]) {
+          const category = EPIC_CHALLENGE_TO_CATEGORY[key];
+          const chRaw = stats.challenges?.[key];
+          const chWeight = typeof chRaw === 'number' && Number.isFinite(chRaw) && chRaw >= 0 ? chRaw * unitWeight : 0;
+          const tlWeight = tlCats?.[category]?.weight ?? 0;
+          merged += Math.max(chWeight, tlWeight);
+        }
+        if (hasAny) {
+          stats.epicMonsterParticipation = merged;
+          stats.epicMonsterSource = 'challenges';
+        }
+      } else if (epic.verifiedCount || (!epic.unverified && stats.epicMonsterParticipation === null)) {
+        stats.epicMonsterOpportunities = epic.opportunities;
+        stats.epicMonsterOpportunityCount = epic.opportunityCount;
+        stats.epicMonsterParticipation = epic.byParticipant.get(player.participantId) ?? 0;
+        stats.epicMonsterSource = 'timeline';
+      }
+    }
+  }
+
+  for (const teamId of [100, 200] as const) {
+    const team = players.filter((p) => p.teamId === teamId);
+    const completeKills = team.length === 5 && team.every((p) => !p.stats.missingKda?.includes('kills'));
+    const teamKills = team.reduce((sum, p) => sum + p.stats.kills, 0);
+    for (const player of team) {
+      const s = player.stats;
+      const provided = s.challenges?.killParticipation;
+      const derived = completeKills && !s.missingKda?.includes('assists')
+        ? teamKills > 0 ? (s.kills + s.assists) / teamKills : 0 : null;
+      const kp = typeof provided === 'number' ? provided : derived;
+      s.killParticipation = kp === null ? null : Math.min(1, Math.max(0, kp));
+    }
+  }
+
   return {
     matchId,
     endedAt: new Date(endedAtMs).toISOString(),
+    endedAtKnown,
     durationMs,
     mapId: numOrNull(source.mapId) ?? 0,
     gameMode: typeof source.gameMode === 'string' ? source.gameMode : 'UNKNOWN',
     queueId: numOrNull(source.queueId),
     ourTeamId,
     winningTeamId,
+    winningTeamKnown: Boolean(winningTeamEntry),
+    ourTeamKnown,
     premadePlayerIds: params.premadePlayerIds ? [...params.premadePlayerIds] : null,
     players,
     timeline,

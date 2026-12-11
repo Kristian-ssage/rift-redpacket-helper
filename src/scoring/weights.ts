@@ -1,4 +1,5 @@
-import type { AppConfig, Role } from '../shared';
+import type { AppConfig, CalibrationMetric, Role } from '../shared';
+import type { Archetype } from './archetypes';
 
 export type ScoringMetricKey =
   | 'goldDiff'
@@ -82,3 +83,36 @@ export function resolveRoleWeights(
   }
   return result;
 }
+
+/** V2 budgets include missing observations. The two output measures share a single
+ * budget: even with the carry specialty their combined weight stays under 47%. */
+export type V2Weights = Partial<Record<CalibrationMetric, number>>;
+export const SPECIALTY_WEIGHT = 0.28;
+
+export const CORE_WEIGHTS: Record<Role, V2Weights> = {
+  TOP: { participation: .13, kda: .23, survival: .20, tower: .14, goldRate: .18,
+    laneGold: .055, laneXp: .045, earlyParticipation: .02 },
+  JUNGLE: { participation: .23, kda: .19, survival: .16, epic: .15, objectiveDamage: .12,
+    vision: .10, earlyParticipation: .05 },
+  MIDDLE: { participation: .19, kda: .21, survival: .18, damageShare: .13, damageEfficiency: .13,
+    laneGold: .055, laneXp: .045, earlyParticipation: .06 },
+  BOTTOM: { participation: .13, kda: .20, survival: .21, damageShare: .17, damageEfficiency: .16,
+    tower: .065, laneGold: .035, laneXp: .03 },
+  UTILITY: { participation: .27, kda: .21, survival: .19, vision: .19, wardsKilled: .045,
+    controlWards: .045, earlyParticipation: .05 },
+};
+
+export const SPECIALTY_WEIGHTS: Record<Archetype, V2Weights> = {
+  engage_tank: { cc: .57, durability: .27, mitigated: .10, takenShare: .06 },
+  enchanter: { allyProtection: .84, cc: .16 },
+  mage_carry: { damageShare: .4, damageEfficiency: .37, cc: .23 },
+  tank_frontline: { durability: .48, mitigated: .20, takenShare: .12, cc: .20 },
+  split_fighter: { tower: .48, goldRate: .26, damageEfficiency: .26 },
+  ranged_specialist: { tower: .30, damageEfficiency: .46, cc: .24 },
+  carry_jungle: { objectiveDamage: .36, damageShare: .29, damageEfficiency: .35 },
+  utility_tank_jungle: { cc: .42, durability: .36, mitigated: .13, takenShare: .09 },
+  control_mage: { damageShare: .35, damageEfficiency: .35, cc: .30 },
+  assassin_roam: { earlyParticipation: .20, participation: .20, damageEfficiency: .30, kda: .30 },
+  utility_mid: { participation: .35, cc: .42, vision: .23 },
+  marksman_carry: { damageShare: .40, damageEfficiency: .40, tower: .20 },
+};

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import sample from '../shared/mock-match.json';
-import type { MatchSnapshot, TimelineFrame } from '../shared';
+import { AppConfigSchema, ROLES, type MatchSnapshot, type PlayerStats, type TeamId, type TimelineFrame } from '../shared';
+import { evaluateMatch, resolveArbitration } from '../billing';
 import {
   interpolateParticipantPosition,
   normalizeTeamScores,
@@ -13,7 +14,7 @@ function cloneSample(): MatchSnapshot {
 }
 
 test('mock-match 样本：队内均值严格 100，识别落后抢大龙免死金牌与中单孤身脱节阵亡', () => {
-  const result = scoreMatch(cloneSample());
+  const result = scoreMatch(cloneSample(), { version: 'v1' });
   assert.equal(result.scores.length, 5);
 
   const avg =
@@ -147,7 +148,8 @@ test('已阵亡队友的残留坐标不算「存活队友」；时间轴缺失�
       p1.alive = false;
     }
   }
-  const withDeadAlly = scoreMatch(match);
+  match.timeline!.events.find((event) => event.type === 'buildingKill')!.building = 'nexus';
+  const withDeadAlly = scoreMatch(match, { version: 'v2' });
   assert.equal(withDeadAlly.scores.find((p) => p.role === 'MIDDLE')!.isolatedDeathAtMs, 2_032_000);
 
   // 时间轴缺失（降级仅用结算面板算分）
@@ -172,4 +174,564 @@ test('坐标线性插值精度校验', () => {
   ];
   const mid = interpolateParticipantPosition(frames, 1, 1_830_000);
   assert.deepEqual(mid, { x: 2500, y: 3500 });
+});
+
+function completeMatch(won = true, minutes = 30): MatchSnapshot {
+  const match = cloneSample();
+  match.durationMs = minutes * 60_000;
+  match.winningTeamId = won ? 100 : 200;
+  const profiles: [string, number, number, number, number, number, number, number][] = [
+    ['Ornn', 4, 3, 8, 23000, 32000, 28, 44],
+    ['Vi', 5, 3, 11, 21000, 26000, 38, 37],
+    ['Orianna', 6, 3, 8, 28000, 20000, 29, 33],
+    ['Jinx', 8, 3, 7, 33000, 17000, 26, 20],
+    ['Leona', 1, 4, 21, 9500, 26000, 78, 68],
+  ];
+  const minutesFactor = minutes / 30;
+  match.players.forEach((p, i) => {
+    const lane = i % 5;
+    const [champion, kills, deaths, assists, damage, taken, vision, cc] = profiles[lane]!;
+    p.champion = champion;
+    p.stats = {
+      kills: Math.max(0, Math.round(kills * minutesFactor)),
+      deaths: Math.round(deaths * minutesFactor), assists: Math.round(assists * minutesFactor),
+      damageToChampions: damage * minutesFactor, damageTaken: taken * minutesFactor,
+      damageSelfMitigated: taken * .9 * minutesFactor,
+      turretDamage: (lane === 4 ? 800 : 4200) * minutesFactor, turretKills: lane === 4 ? 0 : 2,
+      goldEarned: (lane === 4 ? 9000 : 13600) * minutesFactor,
+      visionScore: vision * minutesFactor, crowdControlSeconds: cc * minutesFactor,
+      allyHealing: 0, allyShielding: 0, killParticipation: null,
+      epicMonsterParticipation: 4, damageDealtToObjectives: (lane === 1 ? 22000 : 7800) * minutesFactor,
+      wardsPlaced: lane === 4 ? 28 : 8, wardsKilled: lane === 4 ? 10 : 5, controlWardsBought: 6,
+      minionsKilled: lane === 4 ? 27 : 202, neutralMinionsKilled: lane === 1 ? 136 : 6,
+      champLevel: lane === 4 ? 13 : 16, timeDeadSeconds: deaths * 32, challenges: null,
+    };
+  });
+  const stage = minutes < 14 ? match.durationMs / 2 : 840_000;
+  const phases = [0, stage].map((timestampMs) => ({
+    timestampMs, participants: match.players.map((p) => ({
+      participantId: p.participantId, position: { x: 6000, y: 6000 }, alive: true,
+      totalGold: timestampMs ? (p.role === 'UTILITY' ? 250 : 400) * stage / 60_000 : 500,
+      experience: timestampMs ? 530 * stage / 60_000 : 0,
+    })),
+  }));
+  match.timeline = { frames: phases, events: [] };
+  rebuildFightTimeline(match);
+  return match;
+}
+
+function rebuildFightTimeline(match: MatchSnapshot) {
+  const events = match.players.flatMap((p) => {
+    const teammates = match.players.filter((ally) => ally.teamId === p.teamId && ally !== p);
+    return Array.from({ length: p.stats.kills }, (_, i) => ({
+      type: 'championKill' as const, timestampMs: 100_000 + i * 72_000 + p.participantId * 400,
+      victimId: p.teamId === 100 ? 6 : 1, killerId: p.participantId, position: null,
+      assistingParticipantIds: teammates.slice(i % 3, i % 3 + 2).map((ally) => ally.participantId),
+    }));
+  });
+  match.timeline!.events = events.sort((a, b) => a.timestampMs - b.timestampMs);
+}
+
+function rateRole(match: MatchSnapshot, role: typeof ROLES[number]) {
+  return scoreMatch(match).scores.find((s) => s.role === role)!;
+}
+
+function setStats(match: MatchSnapshot, role: typeof ROLES[number], stats: Partial<PlayerStats>, team: TeamId = 100) {
+  const target = match.players.find((p) => p.teamId === team && p.role === role)!;
+  Object.assign(target.stats, stats);
+  return target;
+}
+
+function bill(match: MatchSnapshot) {
+  return evaluateMatch({
+    matchId: match.matchId, won: match.ourTeamId === match.winningTeamId,
+    scored: scoreMatch(match), consecutiveLossesBefore: 0, config: AppConfigSchema.parse({}),
+  });
+}
+
+test('V2 职业模板是赛前静态分工，硬辅/软辅/输出辅跨模板专长采用绝对值', () => {
+  const match = completeMatch();
+  const opponent = setStats(match, 'UTILITY', { allyHealing: 4400, allyShielding: 5200, crowdControlSeconds: 20 }, 200);
+  opponent.champion = 'Lu Lu';
+  const hard = rateRole(match, 'UTILITY');
+  assert.equal(hard.archetype, '开团硬辅');
+  assert.ok(hard.dimensions!.filter((d) => d.key.endsWith('-specialty'))
+    .every((d) => d.laneAdvantage === null));
+  assert.ok(hard.absoluteScore! >= 58);
+  match.ourTeamId = 200;
+  const soft = rateRole(match, 'UTILITY');
+  assert.equal(soft.archetype, '保护软辅');
+  assert.ok(soft.dimensions!.some((d) => d.key === 'allyProtection-specialty' && d.contribution > 0 && d.laneAdvantage === null));
+  match.ourTeamId = 100;
+  setStats(match, 'UTILITY', { damageToChampions: 24000 }).champion = 'Vel’Koz';
+  const mage = rateRole(match, 'UTILITY');
+  assert.equal(mage.archetype, '输出辅助');
+  assert.ok(mage.dimensions!.some((d) => d.key === 'damageEfficiency-specialty' && d.contribution > 0));
+  for (const player of [hard, soft, mage]) {
+    const specialty = player.dimensions!.filter((d) => d.key.endsWith('-specialty')).reduce((s, d) => s + d.weight, 0);
+    assert.ok(specialty >= .25 && specialty <= .30);
+  }
+  setStats(match, 'UTILITY', {}).champion = '未收录英雄';
+  const common = rateRole(match, 'UTILITY');
+  assert.equal(common.archetype, undefined);
+  assert.ok(common.dimensions!.every((d) => !d.key.endsWith('-specialty')));
+});
+
+test('V2 坦克对分推、野核对工具野、0/0/2 保 KDA 和 0/10 刷承伤', () => {
+  const match = completeMatch();
+  setStats(match, 'TOP', { turretDamage: 14000 }, 200).champion = 'Fiora';
+  setStats(match, 'JUNGLE', { damageToChampions: 32000 }).champion = 'Graves';
+  const tank = rateRole(match, 'TOP');
+  assert.equal(tank.archetype, '坦克前排');
+  assert.ok(tank.dimensions!.some((d) => d.key === 'durability-specialty' && d.laneAdvantage === null));
+  const carry = rateRole(match, 'JUNGLE');
+  assert.equal(carry.archetype, '野核');
+  assert.ok(carry.dimensions!.some((d) => d.key === 'damageEfficiency-specialty' && d.laneAdvantage === null));
+  setStats(match, 'TOP', { kills: 0, deaths: 10, assists: 1, damageTaken: 50000,
+    damageSelfMitigated: 40000, turretDamage: 200, damageToChampions: 4000 });
+  const feeder = rateRole(match, 'TOP');
+  assert.ok(feeder.absoluteScore! < tank.absoluteScore!);
+  assert.ok(feeder.dimensions!.find((d) => d.key === 'durability-specialty')!.contribution < 0);
+  setStats(match, 'UTILITY', { kills: 0, deaths: 0, assists: 2, visionScore: 12, wardsKilled: 0,
+    controlWardsBought: 0, crowdControlSeconds: 6, damageToChampions: 1600 });
+  const idle = rateRole(match, 'UTILITY');
+  assert.ok(idle.dimensions!.find((d) => d.key === 'survival')!.absolute! < .15);
+  assert.ok(idle.absoluteScore! < 40);
+});
+
+test('V2 完整顺风五人全优 0 元，单人真划水出账而 1/4/21 好辅助受保护', () => {
+  const match = completeMatch();
+  const allGood = bill(match);
+  assert.equal(allGood.scored.billingEligibility?.eligible, true);
+  assert.equal(allGood.kind, 'peaceful');
+  assert.ok(allGood.scored.scores.every((p) => p.normalizedScore >= 85 && p.normalizedScore <= 115));
+  assert.ok(allGood.scored.scores.every((p) => p.absoluteScore! >= 58));
+
+  setStats(match, 'TOP', { kills: 0, deaths: 10, assists: 1, damageToChampions: 1500,
+    damageTaken: 15000, damageSelfMitigated: 2000, turretDamage: 0, goldEarned: 7000,
+    crowdControlSeconds: 2 });
+  setStats(match, 'BOTTOM', { kills: 15, assists: 11, deaths: 1, damageToChampions: 62000,
+    goldEarned: 16000, turretDamage: 18000 });
+  rebuildFightTimeline(match);
+  const oneWeak = bill(match);
+  assert.equal(oneWeak.scored.billingEligibility?.eligible, true, JSON.stringify([oneWeak.scored.billingEligibility, oneWeak.scored.scores.map((p) => [p.role, p.normalizedScore, p.evidenceCoverage, p.dimensions?.filter((d) => d.absolute === null).map((d) => d.key)])]));
+  assert.equal(oneWeak.kind, 'carry');
+  const settlement = resolveArbitration(oneWeak, { kind: 'useDefault' });
+  assert.deepEqual(settlement.payments.map((p) => p.payer.playerId), [match.players[0]!.playerId]);
+  assert.ok(oneWeak.scored.scores.find((p) => p.role === 'UTILITY')!.normalizedScore >= 85);
+});
+
+test('V2 败局全员小劣免单，0/12 断层独自击穿 70 进入公审', () => {
+  const match = completeMatch(false);
+  for (const p of match.players.filter((p) => p.teamId === 100)) {
+    p.stats.damageToChampions! *= .88;
+    p.stats.goldEarned! *= .91;
+    p.stats.deaths += 1;
+  }
+  const smallLoss = bill(match);
+  assert.equal(smallLoss.kind, 'effort');
+  assert.ok(smallLoss.scored.scores.every((p) => p.normalizedScore >= 85 && p.normalizedScore <= 115));
+  const culprit = setStats(match, 'MIDDLE', { kills: 0, deaths: 12, assists: 0, goldEarned: 7100, damageToChampions: 2500 });
+  setStats(match, 'UTILITY', { assists: 15 });
+  rebuildFightTimeline(match);
+  const badLoss = bill(match);
+  assert.equal(badLoss.scored.billingEligibility?.eligible, true, JSON.stringify([badLoss.scored.billingEligibility, badLoss.scored.scores.map((p) => [p.role, p.normalizedScore, p.evidenceCoverage, p.dimensions?.filter((d) => d.absolute === null).map((d) => d.key)])]));
+  assert.ok(badLoss.scored.scores.find((p) => p.playerId === culprit.playerId)!.normalizedScore < 70);
+  assert.equal(badLoss.request?.kind, 'unanimousVote');
+  assert.equal(badLoss.subject?.playerId, culprit.playerId);
+});
+
+test('V2 低人头机会收缩、短局取中点、焦灼长局满证据仍可结算', () => {
+  const low = completeMatch(true, 12);
+  for (const p of low.players) Object.assign(p.stats, { kills: 0, assists: 0, deaths: 0 });
+  low.timeline!.events = [{ type: 'gameEnd', timestampMs: low.durationMs, winningTeamId: 100 }];
+  const short = scoreMatch(low);
+  assert.equal(short.billingEligibility?.eligible, true);
+  assert.ok(short.scores.every((p) => p.dimensions!.find((d) => d.key === 'participation')?.absolute === 0));
+  assert.ok(short.scores[0]!.dimensions!.find((d) => d.key === 'laneGold')?.ourValue !== null);
+  assert.ok(short.scores.every((p) => p.isolatedDeathAtMs === null));
+
+  const long = completeMatch(false, 52);
+  const result = bill(long);
+  assert.equal(result.scored.billingEligibility?.eligible, true);
+  assert.equal(Math.round(result.scored.scores.reduce((sum, p) => sum + p.normalizedScore * 10, 0)), 5000);
+});
+
+test('V2 只有时间轴缺失且不影响结算时放行，删除可比敌方字段也不补权', () => {
+  const match = completeMatch();
+  match.timeline = null;
+  setStats(match, 'MIDDLE', { kills: 7, assists: 12, deaths: 2, damageToChampions: 35000 });
+  let scored = scoreMatch(match);
+  assert.equal(scored.billingEligibility?.eligible, true);
+  const ourSupport = scored.scores.find((p) => p.role === 'UTILITY')!;
+  const kept = ourSupport.dimensions!.find((d) => d.key === 'vision')!;
+  setStats(match, 'UTILITY', { visionScore: null, crowdControlSeconds: null,
+    wardsKilled: null, controlWardsBought: null }, 200);
+  scored = scoreMatch(match);
+  const missing = scored.scores.find((p) => p.role === 'UTILITY')!.dimensions!.find((d) => d.key === 'vision')!;
+  assert.equal(missing.weight, kept.weight);
+  assert.equal(missing.absolute, kept.absolute);
+  assert.equal(missing.laneAdvantage, null);
+  assert.equal(scored.billingEligibility?.eligible, true);
+  assert.equal(bill(match).lockedCard?.totalPoolYuan, 0);
+  assert.equal(bill(match).lockedCard?.evidenceNotice, undefined);
+});
+
+test('V2 跨线敏感性会拦账，即使十人均达到 65% 数据覆盖', () => {
+  const match = completeMatch();
+  setStats(match, 'TOP', { damageToChampions: 12000, turretDamage: 1500, deaths: 6 });
+  setStats(match, 'BOTTOM', { damageToChampions: 56000, goldEarned: 15500 });
+  match.timeline = null;
+  setStats(match, 'TOP', { turretDamage: null });
+  const scored = scoreMatch(match);
+  assert.ok(scored.scores.every((p) => p.evidenceCoverage! >= .65));
+  assert.ok(scored.billingEligibility?.reasons.some((reason) => reason.includes('上下界')),
+    JSON.stringify(scored.billingEligibility));
+});
+
+test('V2 双 BOTTOM 按补刀与视野解歧，无依据则保留分路冲突；打乱与阵营编号对调等价', () => {
+  const match = completeMatch();
+  const support = match.players[4]!;
+  support.role = 'BOTTOM';
+  const resolved = scoreMatch(match);
+  assert.equal(resolved.billingEligibility?.roleConflict, false);
+  assert.equal(resolved.scores.find((p) => p.playerId === support.playerId)?.role, 'UTILITY');
+  const rotated = structuredClone(match);
+  rotated.players = [rotated.players[9]!, ...rotated.players.slice(0, 9).reverse()];
+  rotated.timeline?.frames.reverse();
+  rotated.timeline?.events.reverse();
+  rotated.timeline?.frames.forEach((f) => f.participants.reverse());
+  rotated.ourTeamId = 200;
+  rotated.winningTeamId = 200;
+  for (const p of rotated.players) p.teamId = p.teamId === 100 ? 200 : 100;
+  assert.deepEqual(scoreMatch(rotated), resolved);
+  support.stats.minionsKilled = null;
+  const unresolved = scoreMatch(match);
+  assert.equal(unresolved.billingEligibility?.eligible, false);
+  assert.equal(unresolved.billingEligibility?.roleConflict, true);
+  assert.equal(unresolved.scores.find((p) => p.playerId === support.playerId)?.roleKnown, false);
+  assert.equal(bill(match).lockedCard?.totalPoolYuan, 0);
+});
+
+test('V2 时间轴仅凭明确基地被毁或丢大龙且四个队友坐标可靠才标脱节', () => {
+  const draft = cloneSample();
+  const verdict = () => scoreMatch(draft).scores.find((p) => p.role === 'MIDDLE')?.isolatedDeathAtMs;
+  assert.equal(verdict(), null, 'gameEnd 与水晶不构成基地被毁');
+  draft.timeline!.events.find((event) => event.type === 'buildingKill')!.building = 'nexus';
+  assert.equal(verdict(), 2_032_000);
+  const backup = structuredClone(draft.timeline!);
+  for (const f of draft.timeline!.frames.slice(-2)) {
+    for (const pid of [1, 2, 4]) f.participants.find((p) => p.participantId === pid)!.position = null;
+  }
+  assert.equal(verdict(), null);
+  assert.ok(scoreMatch(draft).highlights.some((h) => h.description.includes('脱节证据不足')));
+  draft.timeline = backup;
+  draft.timeline.frames.at(-2)!.timestampMs -= 40_000;
+  assert.equal(verdict(), null);
+});
+
+test('V2 抢龙免死需双方完整金钱帧，缺一人或时间帧超限均不授予', () => {
+  const match = cloneSample();
+  assert.equal(rateRole(match, 'JUNGLE').hasImmunity, true);
+  const frame = match.timeline!.frames[1]!;
+  frame.participants = frame.participants.filter((p) => p.participantId !== 7);
+  assert.equal(rateRole(match, 'JUNGLE').hasImmunity, false);
+  const stale = cloneSample();
+  stale.timeline!.frames[2]!.timestampMs += 20_000;
+  assert.equal(rateRole(stale, 'JUNGLE').hasImmunity, false);
+});
+
+test('原 V1 反例可复现：删除敌辅四字段让中单从 85.2 跌到 78.2 付 2 元，V2 自动免单', () => {
+  const original = cloneSample();
+  original.timeline = null;
+  original.winningTeamId = 100;
+  setStats(original, 'BOTTOM', { damageToChampions: 55000, goldEarned: 16000, turretDamage: 10500, deaths: 2 });
+  const mid = setStats(original, 'MIDDLE', { damageToChampions: 15000, goldEarned: 8000 });
+  setStats(original, 'UTILITY', { visionScore: 110, crowdControlSeconds: 85, allyHealing: 2500, allyShielding: 7000 }, 200);
+  const deleted = structuredClone(original);
+  setStats(deleted, 'UTILITY', { visionScore: null, crowdControlSeconds: null, allyHealing: null, allyShielding: null }, 200);
+  const oldBill = (match: MatchSnapshot) => resolveArbitration(evaluateMatch({
+    matchId: match.matchId, won: true, scored: scoreMatch(match, { version: 'v1' }),
+    config: AppConfigSchema.parse({}), consecutiveLossesBefore: 0,
+  }), { kind: 'useDefault' });
+  assert.ok(!oldBill(original).payments.some((p) => p.payer.playerId === mid.playerId));
+  assert.equal(oldBill(deleted).payments.find((p) => p.payer.playerId === mid.playerId)?.amountYuan, 2);
+  const safe = bill(deleted);
+  assert.equal(safe.scored.billingEligibility?.eligible, false);
+  assert.equal(safe.lockedCard?.totalPoolYuan, 0);
+  assert.equal(safe.lockedCard?.payments.length, 0);
+});
+
+test('分路校准真实作用于 V2 分数和基准，并保持队内总分 500', () => {
+  const match = completeMatch();
+  const base = scoreMatch(match);
+  const tuned = scoreMatch(match, { roleCalibration: { TOP: { offset: -.08, scale: .92, baselines: { kda: 1.1 } } } });
+  assert.notDeepEqual(tuned.scores, base.scores);
+  assert.ok(tuned.scores[0]!.absoluteScore! < base.scores[0]!.absoluteScore!);
+  assert.equal(Math.round(tuned.scores.reduce((sum, p) => sum + p.normalizedScore, 0) * 10), 5000);
+});
+
+test('国服只给数字英雄 ID 也能匹配静态子职业，兼容 Data Dragon 内部别名', () => {
+  const match = completeMatch();
+  setStats(match, 'TOP', {}).champion = 'Champion#36';
+  setStats(match, 'JUNGLE', {}).champion = 'MonkeyKing';
+  setStats(match, 'UTILITY', { allyShielding: 3400 }).champion = 'Champion#888';
+  assert.equal(rateRole(match, 'TOP').champion, 'Dr. Mundo');
+  assert.equal(rateRole(match, 'TOP').archetype, '坦克前排');
+  assert.equal(rateRole(match, 'JUNGLE').archetype, '节奏工具野');
+  assert.equal(rateRole(match, 'UTILITY').archetype, '保护软辅');
+});
+
+test('可靠 alive 帧确认队友提前复活时，不用复活估算误判孤身脱节', () => {
+  const match = cloneSample();
+  match.timeline = {
+    frames: [1_540_000, 1_560_000].map((timestampMs) => ({
+      timestampMs, participants: match.players.map((p) => ({
+        participantId: p.participantId,
+        position: p.participantId === 1 ? { x: 5000, y: 5000 } : { x: 9500, y: 9500 },
+        totalGold: null, experience: null, alive: true,
+      })),
+    })),
+    events: [
+      { type: 'championKill', timestampMs: 1_501_000, victimId: 1, killerId: 6,
+        assistingParticipantIds: [], position: { x: 5000, y: 5000 } },
+      { type: 'championKill', timestampMs: 1_545_000, victimId: 2, killerId: 6,
+        assistingParticipantIds: [], position: { x: 5000, y: 5000 } },
+      { type: 'epicMonsterKill', timestampMs: 1_600_000, monster: 'baron', teamId: 200,
+        killerId: 7, assistingParticipantIds: [], stolen: false },
+    ],
+  };
+  assert.equal(rateRole(match, 'JUNGLE').isolatedDeathAtMs, null);
+  for (const frame of match.timeline.frames) frame.participants[0]!.alive = null;
+  assert.equal(rateRole(match, 'JUNGLE').isolatedDeathAtMs, null);
+  assert.ok(scoreMatch(match).highlights.some((h) => h.description.includes('脱节证据不足')));
+});
+
+test('P0-1 助攻辅 1/4/8 视野 83：删排眼降至 66.7 时不能错发 5 元，完整 70.0 发 2 元', () => {
+  const match = completeMatch();
+  setStats(match, 'TOP', { assists: 16, damageToChampions: 48000, deaths: 1 });
+  setStats(match, 'BOTTOM', { kills: 11, assists: 10, deaths: 1, damageToChampions: 62000 });
+  const support = setStats(match, 'UTILITY', { kills: 1, deaths: 4, assists: 8, visionScore: 83,
+    wardsKilled: 12, controlWardsBought: 0, crowdControlSeconds: 45, damageTaken: 18500,
+    damageSelfMitigated: 900, damageToChampions: 1000,
+  });
+  rebuildFightTimeline(match);
+  assert.equal(rateRole(match, 'UTILITY').normalizedScore, 70);
+  const full = resolveArbitration(bill(match), { kind: 'useDefault' });
+  assert.equal(full.payments.find((p) => p.payer.playerId === support.playerId)?.amountYuan, 2);
+  support.stats.wardsKilled = null;
+  assert.equal(rateRole(match, 'UTILITY').normalizedScore, 66.7);
+  const missing = bill(match);
+  assert.equal(missing.lockedCard?.totalPoolYuan, 0);
+  assert.match(missing.lockedCard?.evidenceNotice ?? '', /缺项上下界/);
+  match.timeline!.events.push({ type: 'multiKill', timestampMs: 1_450_000,
+    participantId: support.participantId, count: 5 });
+  const immune = bill(match);
+  assert.equal(immune.scored.billingEligibility?.eligible, true);
+  assert.equal(immune.kind, 'peaceful');
+});
+
+test('P0-2 对手 Lulu 治疗护盾缺失不影响我方 Leona 与真实 5 元带飞账单', () => {
+  const match = completeMatch();
+  const target = setStats(match, 'TOP', { kills: 0, deaths: 10, assists: 1, damageToChampions: 1500,
+    damageTaken: 15000, damageSelfMitigated: 2000, turretDamage: 0, goldEarned: 7000, crowdControlSeconds: 2 });
+  setStats(match, 'BOTTOM', { kills: 15, assists: 11, deaths: 1, damageToChampions: 62000,
+    goldEarned: 16000, turretDamage: 18000 });
+  setStats(match, 'UTILITY', { allyHealing: 5500, allyShielding: 8000 }, 200).champion = 'Lulu';
+  rebuildFightTimeline(match);
+  const full = bill(match);
+  assert.equal(full.scored.billingEligibility?.eligible, true);
+  assert.deepEqual(resolveArbitration(full, { kind: 'useDefault' }).payments.map((p) => [p.payer.playerId, p.amountYuan]),
+    [[target.playerId, 5]]);
+  setStats(match, 'UTILITY', { allyHealing: null, allyShielding: null }, 200);
+  const missing = bill(match);
+  assert.deepEqual(missing.scored.scores, full.scored.scores);
+  assert.equal(missing.scored.billingEligibility?.eligible, true);
+  assert.deepEqual(resolveArbitration(missing, { kind: 'useDefault' }).payments,
+    resolveArbitration(full, { kind: 'useDefault' }).payments);
+});
+
+test('P0-4 42 分中单的大龙免死资格待核时拦住公审，安全选手或已证实非抢夺时放行', () => {
+  const match = completeMatch(false);
+  const mid = setStats(match, 'MIDDLE', { kills: 0, deaths: 12, assists: 0, goldEarned: 7100, damageToChampions: 2500 });
+  setStats(match, 'UTILITY', { assists: 15 });
+  rebuildFightTimeline(match);
+  const timestampMs = 1_550_000;
+  match.timeline!.frames.push({ timestampMs, participants: match.players.map((p) => ({
+    participantId: p.participantId, position: null, alive: true,
+    totalGold: p.teamId === 100 ? 12000 : 13000, experience: 10000,
+  })) });
+  const stolen = { type: 'epicMonsterKill', timestampMs, monster: 'baron', teamId: 100,
+    killerId: mid.participantId, assistingParticipantIds: [], stolen: true,
+  } as const;
+  match.timeline!.events.push({ ...stolen, assistingParticipantIds: [] });
+  const event = match.timeline!.events.at(-1)!;
+  assert.equal(event.type, 'epicMonsterKill');
+  assert.equal(rateRole(match, 'MIDDLE').normalizedScore, 42);
+  assert.equal(rateRole(match, 'MIDDLE').hasImmunity, true);
+  assert.equal(bill(match).kind, 'effort');
+
+  const incompleteEconomy = structuredClone(match);
+  incompleteEconomy.timeline!.frames.at(-1)!.participants[9]!.totalGold = null;
+  assert.equal(bill(incompleteEconomy).lockedCard?.totalPoolYuan, 0);
+  assert.match(bill(incompleteEconomy).lockedCard?.evidenceNotice ?? '', /抢龙免死资格待核/);
+  incompleteEconomy.timeline!.frames.at(-1)!.participants[9]!.totalGold = -1;
+  assert.match(bill(incompleteEconomy).lockedCard?.evidenceNotice ?? '', /抢龙免死资格待核/);
+  event.stolen = null;
+  assert.equal(bill(match).request, null);
+  assert.match(bill(match).lockedCard?.evidenceNotice ?? '', /抢龙免死资格待核/);
+  mid.stats.challenges = { objectivesStolen: 0 };
+  assert.equal(bill(match).subject?.playerId, mid.playerId);
+
+  const safe = completeMatch(false);
+  safe.timeline!.events.push({ ...stolen, assistingParticipantIds: [], killerId: 2, stolen: null });
+  assert.equal(bill(safe).kind, 'effort');
+  assert.equal(bill(safe).scored.billingEligibility?.eligible, true);
+});
+
+test('P1-1 30 分钟 23:15 胜局的 12k 单治疗、单护盾、各半保护等分，半项缺失留不确定', () => {
+  const match = completeMatch();
+  setStats(match, 'TOP', { kills: 3 });
+  for (const [i, kills] of [2, 3, 4, 5, 1].entries()) match.players[i + 5]!.stats.kills = kills!;
+  const support = setStats(match, 'UTILITY', { kills: 1, deaths: 4, assists: 8, visionScore: 83 });
+  rebuildFightTimeline(match);
+  const results = [
+    { champion: 'Soraka', allyHealing: 12000, allyShielding: 0 },
+    { champion: 'Lulu', allyHealing: 0, allyShielding: 12000 },
+    { champion: 'Sona', allyHealing: 6000, allyShielding: 6000 },
+  ].map(({ champion, ...stats }) => {
+    setStats(match, 'UTILITY', stats).champion = champion;
+    const score = rateRole(match, 'UTILITY');
+    assert.ok(score.normalizedScore >= 85 && score.evidenceCoverage === 1);
+    assert.equal(score.dimensions?.find((d) => d.key === 'allyProtection-specialty')?.ourValue, 400);
+    return [score.normalizedScore, score.absoluteScore];
+  });
+  assert.deepEqual(results[0], results[1]);
+  assert.deepEqual(results[1], results[2]);
+  support.stats.allyShielding = null;
+  const partial = rateRole(match, 'UTILITY').dimensions?.find((d) => d.key === 'allyProtection-specialty');
+  assert.equal(partial?.ourValue, 200);
+  assert.equal(partial?.ourValueIsLowerBound, true);
+  assert.ok((partial?.absolute ?? 0) > 0.99);
+  assert.equal(partial?.evidence, 'missing');
+});
+
+test('P0-1 删打野目标伤害从 70.5 降到 62.0，缺项门禁挡住误公审', () => {
+  const match = completeMatch(false);
+  const jungle = setStats(match, 'JUNGLE', { kills: 0, deaths: 5, assists: 11, damageToChampions: 16000,
+    damageDealtToObjectives: 50000, epicMonsterParticipation: 0, crowdControlSeconds: 20,
+    visionScore: 38, damageTaken: 15000, damageSelfMitigated: 4000,
+  });
+  setStats(match, 'JUNGLE', { damageDealtToObjectives: 50000 }, 200);
+  rebuildFightTimeline(match);
+  assert.equal(rateRole(match, 'JUNGLE').normalizedScore, 70.5);
+  assert.equal(bill(match).kind, 'effort');
+  jungle.stats.damageDealtToObjectives = null;
+  assert.equal(rateRole(match, 'JUNGLE').normalizedScore, 62);
+  const uncertain = bill(match);
+  assert.equal(uncertain.request, null);
+  assert.equal(uncertain.lockedCard?.totalPoolYuan, 0);
+  assert.match(uncertain.lockedCard?.evidenceNotice ?? '', /缺项上下界/);
+});
+
+test('P0-1 同一完整胜负样本逐玩家擦去单个面板字段，放行时付款和仲裁必须一致', () => {
+  const winner = completeMatch();
+  setStats(winner, 'TOP', { kills: 0, deaths: 10, assists: 1, damageToChampions: 1500,
+    damageTaken: 15000, damageSelfMitigated: 2000, turretDamage: 0, goldEarned: 7000, crowdControlSeconds: 2 });
+  setStats(winner, 'BOTTOM', { kills: 15, assists: 11, deaths: 1, damageToChampions: 62000,
+    goldEarned: 16000, turretDamage: 18000 });
+  rebuildFightTimeline(winner);
+  const loser = completeMatch(false);
+  setStats(loser, 'MIDDLE', { kills: 0, deaths: 12, assists: 0, goldEarned: 7100, damageToChampions: 2500 });
+  setStats(loser, 'UTILITY', { assists: 15 });
+  rebuildFightTimeline(loser);
+  const fields = ['kills', 'deaths', 'assists', 'damageToChampions', 'damageTaken', 'turretDamage',
+    'goldEarned', 'visionScore', 'crowdControlSeconds', 'allyHealing', 'allyShielding',
+    'epicMonsterParticipation', 'damageSelfMitigated', 'damageDealtToObjectives', 'wardsKilled',
+    'controlWardsBought'] as const;
+  const signature = (draft: ReturnType<typeof bill>) => ({
+    request: draft.request,
+    payments: resolveArbitration(draft, {
+      kind: draft.request?.kind === 'unanimousVote' ? 'unanimousApproval' : 'useDefault',
+    }).payments,
+  });
+  for (const complete of [winner, loser]) {
+    const full = bill(complete);
+    assert.equal(full.scored.billingEligibility?.eligible, true);
+    assert.ok(full.request);
+    for (const [i, player] of complete.players.entries()) for (const field of fields) {
+      const erased = structuredClone(complete);
+      const stats = erased.players[i]!.stats;
+      if (field === 'kills' || field === 'deaths' || field === 'assists') {
+        stats[field] = 0;
+        stats.missingKda = [field];
+      } else stats[field] = null;
+      const draft = bill(erased);
+      if (draft.scored.billingEligibility?.eligible) {
+        assert.deepEqual(signature(draft), signature(full), `${player.role} ${player.teamId} ${field}`);
+      } else {
+        assert.equal(draft.lockedCard?.totalPoolYuan, 0);
+        assert.equal(draft.request, null);
+      }
+    }
+  }
+});
+
+test('P0-1 旧面板省略史诗来源与 challenges 的每分钟口径相同，擦来源不改变同路分或账单', () => {
+  const match = completeMatch();
+  setStats(match, 'JUNGLE', { epicMonsterParticipation: 3, epicMonsterSource: 'challenges' });
+  const opponent = setStats(match, 'JUNGLE', { epicMonsterParticipation: 6, epicMonsterSource: 'challenges' }, 200);
+  const before = scoreMatch(match);
+  assert.notEqual(before.scores.find((p) => p.role === 'JUNGLE')?.dimensions?.find((d) => d.key === 'epic')?.laneAdvantage, null);
+  delete opponent.stats.epicMonsterSource;
+  assert.deepEqual(scoreMatch(match), before);
+});
+
+test('R2 P0-1/P1-1 30 分钟索拉卡 12k 治疗仅缺护盾字段时保留已证实高保护下界，不误降成整队免单', () => {
+  const match = completeMatch();
+  setStats(match, 'TOP', { kills: 0, deaths: 10, assists: 1, damageToChampions: 6000, turretDamage: 0, goldEarned: 8200 });
+  const sup = setStats(match, 'UTILITY', { kills: 1, deaths: 2, assists: 18, visionScore: 72, allyHealing: 12000, allyShielding: 0 });
+  sup.champion = 'Soraka';
+  rebuildFightTimeline(match);
+  const full = bill(match);
+  assert.equal(full.scored.billingEligibility?.eligible, true);
+  assert.equal(full.kind, 'carry');
+  const fullSupScore = full.scored.scores.find((p) => p.role === 'UTILITY')!.normalizedScore;
+
+  sup.stats.allyShielding = null;
+  const missingShield = bill(match);
+  const missingSupScore = missingShield.scored.scores.find((p) => p.role === 'UTILITY')!.normalizedScore;
+  assert.ok(Math.abs(missingSupScore - fullSupScore) <= 0.2, `Expected ~${fullSupScore}, got ${missingSupScore}`);
+  assert.equal(missingShield.scored.billingEligibility?.eligible, true);
+  assert.equal(missingShield.kind, 'carry');
+});
+
+test('R2 P0-4 逆风抢大龙已证实但缺 killerId 时，42 分中单被门禁保护不误送公审', () => {
+  const match = completeMatch(false);
+  setStats(match, 'MIDDLE', { kills: 0, deaths: 12, assists: 1, damageToChampions: 6500, goldEarned: 8500 });
+  rebuildFightTimeline(match);
+  match.timeline!.frames.push(
+    {
+      timestampMs: 1_500_000,
+      participants: match.players.map((p) => ({
+        participantId: p.participantId, position: { x: 5000, y: 10000 },
+        totalGold: p.teamId === 100 ? 9000 : 12000, experience: 11000, alive: true,
+      })),
+    },
+    {
+      timestampMs: 1_560_000,
+      participants: match.players.map((p) => ({
+        participantId: p.participantId, position: { x: 5000, y: 10000 },
+        totalGold: p.teamId === 100 ? 9400 : 12500, experience: 11500, alive: true,
+      })),
+    },
+  );
+  match.timeline!.events.push({
+    type: 'epicMonsterKill', timestampMs: 1_530_000, monster: 'baron', teamId: 100,
+    killerId: null, assistingParticipantIds: [2], stolen: true,
+  });
+  const res = bill(match);
+  assert.equal(res.scored.billingEligibility?.eligible, false);
+  assert.equal(res.request, null);
+  assert.equal(res.lockedCard?.totalPoolYuan, 0);
 });

@@ -78,3 +78,15 @@ test('mock match has five roles per team and consistent timeline references', ()
     type: 'gameEnd', timestampMs: match.durationMs, winningTeamId: match.winningTeamId,
   });
 });
+
+test('V2 配置允许旧配置并校验分路校准的边界、指标和有效性', () => {
+  assert.equal(AppConfigSchema.parse({}).scoringVersion, 'v2');
+  assert.equal(AppConfigSchema.parse({ scoringVersion: 'v1',
+    roleCalibration: { UTILITY: { offset: .02, scale: 1.05, baselines: { shielding: 1.1 } } },
+  }).scoringVersion, 'v1');
+  for (const roleCalibration of [
+    {}, { SUPPORT: { offset: .03 } }, { TOP: { offset: 0, scale: 1 } }, { TOP: { scale: 0 } },
+    { TOP: { offset: .2 } }, { TOP: { baselines: { fakeMetric: 1.1 } } },
+    { TOP: { baselines: { kda: 1 } } },
+  ]) assert.equal(AppConfigSchema.safeParse({ roleCalibration }).success, false);
+});

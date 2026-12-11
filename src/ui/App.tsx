@@ -15,7 +15,7 @@ import {
   type ReadOnlyMatchCollector,
   type RecentMatchSummary,
 } from '../lcu';
-import type { OpeningClaimSession, VotingSession } from '../notifier';
+import type { OpeningClaimSession, VotingSession, VotingState } from '../notifier';
 import { StartupPanel } from './components/StartupPanel';
 import { SettingsPanel } from './components/SettingsPanel';
 import { VerdictDesk } from './components/VerdictDesk';
@@ -35,6 +35,14 @@ import {
   createRuntimeOpeningSession,
   createRuntimeVotingSession,
   finalizeActiveRound,
+  authorizeHostDecision,
+  asJsonReplay,
+  applyRoundSettings,
+  canSupplementLiveMatch,
+  isRoundArbitrating,
+  votingForGateway,
+  hostCanDecide,
+  recordableRound,
   processMatchSnapshot,
   verdictToPlainText,
   type ActiveRound,
@@ -66,7 +74,14 @@ export function App() {
   const [phase, setPhase] = useState<'startup' | 'app'>('startup');
   const [tab, setTab] = useState<Tab>('desk');
   const [round, setRound] = useState<ActiveRound | null>(null);
-  const [roundCounter, setRoundCounter] = useState(1);
+  const roundCounter = useRef(1);
+  const currentRoundRef = useRef<ActiveRound | null>(null);
+  currentRoundRef.current = round;
+  const launchedIds = useRef(new Set<string>());
+  const sessionStartedAt = useRef<number | null>(null);
+  const latestLockedEnd = useRef<number | null>(null);
+  const latestLockedEndKnown = useRef(true);
+  const [deliveryNotes, setDeliveryNotes] = useState<Record<number, string>>({});
   const [rounds, setRounds] = useState<LockedRoundRecord[]>([]);
   const [consecutiveLosses, setConsecutiveLosses] = useState(0);
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
@@ -75,6 +90,11 @@ export function App() {
   const [openingStatus, setOpeningStatus] = useState('');
   const [intakeError, setIntakeError] = useState('');
   const [kookWsConnected, setKookWsConnected] = useState(false);
+  const [votingState, setVotingState] = useState<VotingState | null>(null);
+  const gatewayStatus = useRef<{ token?: string; state: 'connecting' | 'connected' | 'unavailable' }>({ state: 'unavailable' });
+  const gatewayEpoch = useRef(0);
+  const gatewayWork = useRef(Promise.resolve());
+  const voteBinding = useRef<{ session: VotingSession; epoch: number } | null>(null);
   const [lcuStatusText, setLcuStatusText] = useState(nativeMode ? '国服监听未开启' : '浏览器模式');
   const [lcuWatching, setLcuWatching] = useState(false);
   const [recentMatches, setRecentMatches] = useState<RecentMatchSummary[]>([]);
@@ -88,73 +108,91 @@ export function App() {
   const openingSessionRef = useRef<OpeningClaimSession | null>(null);
   const votingSessionRef = useRef<VotingSession | null>(null);
   const votingRoundIndexRef = useRef<number | null>(null);
-  const kookGatewayRef = useRef<NativeKookGatewayHandle | null>(null);
   const lcuWatcherRef = useRef<NativeLcuWatcherHandle | null>(null);
   const lcuCollectorRef = useRef<ReadOnlyMatchCollector | null>(null);
-  const importSnapshotRef = useRef<(snapshot: MatchSnapshot, fileName: string) => void>(() => {});
+  const importSnapshotRef = useRef<(snapshot: MatchSnapshot, fileName: string, mode?: 'live' | 'replay') => void>(() => {});
+
+  const syncVoting = (session: VotingSession) => {
+    if (session === votingSessionRef.current) setVotingState(session.getState());
+  };
+  const startVote = (session: VotingSession) => {
+    void session.start().then(() => syncVoting(session));
+  };
 
   // Tauri 桌面端自动接入 KOOK 官方 WebSocket 网关，实时驱动 T05C 开盘认领与 T05B 5 分钟频道投票。
   useEffect(() => {
     const token = config.kook?.botToken;
-    if (!nativeMode || !token) {
-      setKookWsConnected(false);
-      return;
-    }
+    const epoch = ++gatewayEpoch.current;
     let cancelled = false;
-    void startNativeKookGateway({
-      botToken: token,
-      onStatus: (status) => {
-        if (cancelled) return;
-        setKookWsConnected(status.connected);
-        if (!status.connected) {
-          votingSessionRef.current?.noteDisconnected();
+    let handle: NativeKookGatewayHandle | null = null;
+    const isCurrent = () => !cancelled && gatewayEpoch.current === epoch;
+    gatewayStatus.current = { token, state: nativeMode && token ? 'connecting' : 'unavailable' };
+    setKookWsConnected(false);
+
+    const onConnection = (connected: boolean) => {
+      if (!isCurrent()) return;
+      setKookWsConnected(connected);
+      gatewayStatus.current = { token, state: connected ? 'connected' : 'unavailable' };
+      const session = votingForGateway(voteBinding.current, epoch);
+      if (session) {
+        if (connected && session.getState().phase === 'idle') startVote(session);
+        if (!connected) {
+          session.noteDisconnected();
+          syncVoting(session);
         }
-      },
-      onButtonClick: (evt) => {
-        if (cancelled) return;
-        // 1. 尝试交由 T05C 开盘认领会话处理并原地更新开盘卡
-        const openSession = openingSessionRef.current;
-        if (openSession) {
-          const res = openSession.handleEvent(evt);
-          if (res.accepted) {
-            const persisted = openSession.getPersistentBindings();
-            setConfig((prev) =>
-              prev.kook
-                ? { ...prev, kook: { ...prev.kook, userIdsByPlayerId: persisted } }
-                : prev,
-            );
-            setOpeningStatus(`收到 KOOK 小号自助认领，已自动记住绑定并同步更新原卡。`);
-            void openSession.syncCard();
-            return;
-          }
-        }
-        // 2. 尝试交由 T05B 5 分钟投票会话处理，锁定后立即结算并原地更新投票卡
-        const voteSession = votingSessionRef.current;
-        if (voteSession) {
-          const res = voteSession.handleEvent(evt, Date.now());
-          if (res.accepted && res.state.phase === 'locked' && res.state.decision) {
-            const lockedDecision = res.state.decision;
-            setRound((prev) =>
-              prev && !prev.card
-                ? finalizeActiveRound(prev, lockedDecision, false, Date.now())
-                : prev,
-            );
-          }
-        }
-      },
-    }).then((handle) => {
-      if (cancelled) {
-        void handle.stop();
-      } else {
-        kookGatewayRef.current = handle;
+      }
+    };
+
+    gatewayWork.current = gatewayWork.current.then(async () => {
+      if (!isCurrent() || !nativeMode || !token) return;
+      try {
+        handle = await startNativeKookGateway({
+          botToken: token,
+          onStatus: (status) => onConnection(status.connected),
+          onButtonClick: (evt) => {
+            if (!isCurrent()) return;
+            // 1. 尝试交由 T05C 开盘认领会话处理并原地更新开盘卡
+            const openSession = openingSessionRef.current;
+            if (openSession) {
+              const res = openSession.handleEvent(evt);
+              if (res.accepted) {
+                const persisted = openSession.getPersistentBindings();
+                setConfig((prev) =>
+                  prev.kook
+                    ? { ...prev, kook: { ...prev.kook, userIdsByPlayerId: persisted } }
+                    : prev,
+                );
+                setOpeningStatus(`收到 KOOK 小号自助认领，已自动记住绑定并同步更新原卡。`);
+                void openSession.syncCard();
+                return;
+              }
+            }
+            // 2. 尝试交由 T05B 5 分钟投票会话处理，锁定后立即结算并原地更新投票卡
+            const voteSession = votingForGateway(voteBinding.current, epoch);
+            if (voteSession) {
+              const receivedAt = Date.now();
+              const res = voteSession.handleEvent(evt, receivedAt);
+              if (res.accepted || res.state.phase === 'locked') syncVoting(voteSession);
+              if (res.state.phase === 'locked' && res.state.decision) {
+                const lockedDecision = res.state.decision;
+                setRound((prev) =>
+                  prev && prev.draft.matchId === res.state.roundId && !prev.card
+                    ? finalizeActiveRound(prev, lockedDecision, res.state.lockedReason === 'timeout', receivedAt)
+                    : prev,
+                );
+              }
+            }
+          },
+        });
+      } catch {
+        onConnection(false);
       }
     });
 
     return () => {
       cancelled = true;
-      const handle = kookGatewayRef.current;
-      kookGatewayRef.current = null;
-      if (handle) void handle.stop();
+      // The native stop command is shared. Wait for this instance before starting its replacement.
+      gatewayWork.current = gatewayWork.current.then(() => handle?.stop()).catch(() => {});
     };
   }, [nativeMode, config.kook?.botToken]);
 
@@ -171,36 +209,50 @@ export function App() {
   useEffect(() => {
     if (!round || round.card || round.deadlineMs === null) return;
     const deadlineMs = round.deadlineMs;
+    const pendingMatchId = round.draft.matchId;
     const tick = () => {
       const now = Date.now();
-      votingSessionRef.current?.tick(now);
+      const vote = votingSessionRef.current;
+      const state = vote?.tick(now);
+      if (vote && state?.phase === 'locked') syncVoting(vote);
       const left = Math.max(0, Math.ceil((deadlineMs - now) / 1000));
       setRound((prev) => {
-        if (!prev || prev.card || prev.deadlineMs !== deadlineMs) return prev;
-        return left > 0
-          ? prev.secondsLeft === left
-            ? prev
-            : { ...prev, secondsLeft: left }
-          : finalizeActiveRound(prev, { kind: 'useDefault' }, true, now);
+        if (!prev || prev.card || prev.draft.matchId !== pendingMatchId || prev.deadlineMs !== deadlineMs) return prev;
+        if (state?.roundId === prev.draft.matchId && state.decision && state.lockedReason !== 'timeout') {
+          // The channel already validated this decision against the deadline when it arrived.
+          return finalizeActiveRound(prev, state.decision, false, Math.min(now, deadlineMs - 1));
+        }
+        if (left === 0) return finalizeActiveRound(prev, { kind: 'useDefault' }, true, now);
+        return prev.secondsLeft === left ? prev : { ...prev, secondsLeft: left };
       });
     };
     const id = window.setInterval(tick, 250);
     return () => window.clearInterval(id);
-  }, [round?.deadlineMs, round?.card]);
+  }, [round?.deadlineMs, round?.card, round?.draft.matchId]);
 
   // 卡片一经锁定即刻写入本晚记录、更新连败计数，并走 T05B 原卡更新或 T05 Notifier 推送最终卡。
   useEffect(() => {
-    if (!round?.card) return;
-    const { card, index, draft } = round;
-    setRounds((prev) => (prev.some((item) => item.index === index) ? prev : [...prev, { index, card }]));
+    const record = recordableRound(round);
+    if (!round || !record) return;
+    const { card, index } = record;
+    const { draft } = round;
+    if (deliveredRoundRef.current.has(index)) return;
+    deliveredRoundRef.current.add(index);
+    latestLockedEndKnown.current = record.endedAtMs !== undefined;
+    if (record.endedAtMs !== undefined) {
+      latestLockedEnd.current = Math.max(latestLockedEnd.current ?? -Infinity, record.endedAtMs);
+    }
+    setRounds((prev) => [...prev, record]);
     setSelectedIndex(index);
     setConsecutiveLosses(draft.nextConsecutiveLosses);
 
-    if (deliveredRoundRef.current.has(index)) return;
-    deliveredRoundRef.current.add(index);
-
     const activeVoting =
       votingRoundIndexRef.current === index ? votingSessionRef.current : null;
+
+    const reportDelivery = (message: string) => {
+      if (!deliveredRoundRef.current.has(index)) return;
+      setDeliveryNotes((prev) => ({ ...prev, [index]: message }));
+    };
 
     const deliver = async () => {
       if (activeVoting) {
@@ -210,28 +262,16 @@ export function App() {
           if (config.copyToClipboard && clip?.available) {
             await clip.copy(verdictToPlainText(card));
           }
-          setRound((prev) =>
-            prev && prev.index === index
-              ? { ...prev, deliveryNote: '已原地更新 KOOK 投票卡为唯一最终判决书（按钮已移除）。' }
-              : prev,
-          );
+          reportDelivery('已在 KOOK 原投票卡更新最终判决。');
           return;
         }
         if (settleRes.status === 'skipped_create_unknown') {
-          setRound((prev) =>
-            prev && prev.index === index
-              ? { ...prev, deliveryNote: '原投票卡送达未知，为防重复发卡已保留本地纯文本供手动转发。' }
-              : prev,
-          );
+          reportDelivery('投票卡送达状态未知，可复制本地判决。');
           return;
         }
         // 仅明确未发布（send_final_via_notifier）时才降级调用 T05 发送最终卡
         if (settleRes.status !== 'send_final_via_notifier') {
-          setRound((prev) =>
-            prev && prev.index === index
-              ? { ...prev, deliveryNote: `原投票卡更新状态：${settleRes.status}，已保留本地文本保底。` }
-              : prev,
-          );
+          reportDelivery(`KOOK 投票卡更新未完成（${settleRes.status}），可复制本地判决。`);
           return;
         }
       }
@@ -245,10 +285,10 @@ export function App() {
               ? '未配置 KOOK，已自动复制最终卡纯文本到剪贴板。'
               : '未配置 KOOK，可在右侧直接复制最终卡纯文本。'
             : `KOOK 推送状态：${res.send.status}（${res.send.reason ?? '已触发剪贴板保底'}）。`;
-      setRound((prev) => (prev && prev.index === index ? { ...prev, deliveryNote: text } : prev));
+      reportDelivery(text);
     };
 
-    void deliver();
+    void deliver().catch(() => reportDelivery('交付失败，可手动复制最终判决。'));
   }, [round?.card, round?.index, notifier, config.copyToClipboard]);
 
   const confirmStartup = async (
@@ -256,6 +296,7 @@ export function App() {
     userIdsByPlayerId: Record<string, string>,
     sendOpeningCard: boolean,
   ) => {
+    sessionStartedAt.current ??= Date.now();
     const nextConfig: AppConfig = {
       ...config,
       amounts,
@@ -287,17 +328,21 @@ export function App() {
 
   const launchRoundFromDraft = (params: {
     label: string;
-    source: 'snapshot' | 'scenario';
+    endedAtMs?: number;
+    source: ActiveRound['source'];
+    participants: MatchPlayerRef[];
     lockedConfig: AppConfig;
     scored: ActiveRound['scored'];
     draft: ActiveRound['draft'];
   }) => {
-    const index = roundCounter;
-    setRoundCounter(index + 1);
+    const live = params.source === 'snapshot';
+    const index = live ? roundCounter.current++ : 0;
+    if (live) launchedIds.current.add(params.draft.matchId);
     const needsArbitration = params.draft.lockedCard === null && params.draft.request !== null;
     const base: ActiveRound = {
       index,
       label: params.label,
+      endedAtMs: params.endedAtMs,
       source: params.source,
       lockedConfig: params.lockedConfig,
       scored: params.scored,
@@ -309,30 +354,38 @@ export function App() {
         params.draft.lockedCard && params.draft.kind === 'carry' && !params.lockedConfig.features.mvpExemption
           ? 'MVP 豁免权已关闭，跳过仲裁，直接按固定档位锁定。'
           : '',
-      deliveryNote: '',
+      deliveryNote: live ? '' :
+        `${params.source === 'replay' ? '历史 / 离线复盘' : '演练'} · 不发 KOOK，不计入本晚与连败`,
     };
 
     votingSessionRef.current = null;
+    voteBinding.current = null;
     votingRoundIndexRef.current = null;
-    if (needsArbitration && params.lockedConfig.kook) {
+    setVotingState(null);
+    if (live && needsArbitration && params.lockedConfig.kook) {
       const voteSession = createRuntimeVotingSession({
         draft: params.draft,
         config: params.lockedConfig,
-        players,
+        players: params.participants,
         nowMs: Date.now(),
       });
       if (voteSession) {
         votingSessionRef.current = voteSession;
         votingRoundIndexRef.current = index;
-        if (nativeMode && !kookWsConnected) {
-          voteSession.noteDisconnected();
-        } else {
-          void voteSession.start();
-        }
+        const gateway = gatewayStatus.current;
+        const currentToken = gateway.token === params.lockedConfig.kook?.botToken;
+        voteBinding.current = { session: voteSession, epoch: gatewayEpoch.current + (currentToken ? 0 : 1) };
+        if (!nativeMode || (currentToken && gateway.state === 'unavailable')) voteSession.noteDisconnected();
+        else if (currentToken && gateway.state === 'connected') startVote(voteSession);
+        syncVoting(voteSession);
       }
     }
 
+    currentRoundRef.current = base;
+    setCopyNote('');
     setRound(base);
+    if (!live) setSelectedIndex(0);
+    else if (!base.card) setSelectedIndex(null);
   };
 
   const startScenario = (id: string) => {
@@ -347,9 +400,9 @@ export function App() {
     const rawScenario = findScenario(id);
     const scenario = effectiveScenario(rawScenario, lockedConfig.features);
     const scored = buildScoredMatch(scenario, lockedConfig.features);
-    const lossesBefore = scenario.id === 'fuse' ? 2 : consecutiveLosses;
+    const lossesBefore = scenario.id === 'fuse' ? 2 : 0;
     const draft = evaluateMatch({
-      matchId: `${sessionId}-round-${String(roundCounter).padStart(3, '0')}`,
+      matchId: `${sessionId}-scenario-${scenario.id}`,
       won: scenario.won,
       scored,
       config: lockedConfig,
@@ -359,19 +412,42 @@ export function App() {
     launchRoundFromDraft({
       label: scenario.label,
       source: 'scenario',
+      participants: scored.scores,
       lockedConfig,
       scored,
       draft,
     });
   };
 
-  const importSnapshot = (snapshot: MatchSnapshot, fileName: string) => {
-    if (round && !round.card) return;
+  const supplementContext = () => {
+    const current = currentRoundRef.current;
+    const currentLockedEnd = current?.source === 'snapshot' && current.card ? current.endedAtMs : undefined;
+    const latest = Math.max(latestLockedEnd.current ?? -Infinity, currentLockedEnd ?? -Infinity);
+    return {
+      startedAtMs: sessionStartedAt.current,
+      latestLockedEndMs: Number.isFinite(latest) ? latest : null,
+      latestLockedEndKnown: current?.source === 'snapshot' && current.card
+        ? currentLockedEnd !== undefined : latestLockedEndKnown.current,
+      nowMs: Date.now(),
+      matchIds: launchedIds.current,
+    };
+  };
+
+  const importSnapshot = (snapshot: MatchSnapshot, fileName: string, mode: 'live' | 'replay' = 'replay') => {
+    const current = currentRoundRef.current;
+    if (current && !current.card && !(mode === 'live' && current.source === 'scenario')) return;
+    if (mode === 'live' && launchedIds.current.has(snapshot.matchId)) {
+      setIntakeError('该对局已计入本晚。');
+      return;
+    }
     const lockedConfig = config;
     const result = processMatchSnapshot({
       snapshot,
       config: lockedConfig,
-      consecutiveLossesBefore: consecutiveLosses,
+      consecutiveLossesBefore: current?.source === 'snapshot' && current.card
+        ? current.draft.nextConsecutiveLosses : consecutiveLosses,
+      mode,
+      supplementSession: snapshot.origin === 'lcu-history' && mode === 'live' ? supplementContext() : undefined,
       nowMs: Date.now(),
     });
     if (!result.ok) {
@@ -383,10 +459,12 @@ export function App() {
     const ourRefs = snapshot.players
       .filter((p) => p.teamId === snapshot.ourTeamId)
       .map((p) => ({ playerId: p.playerId, displayName: p.displayName }));
-    if (ourRefs.length === 5) setPlayers(ourRefs);
+    if (mode === 'live' && ourRefs.length === 5) setPlayers(ourRefs);
     launchRoundFromDraft({
-      label: `快照 · ${fileName}`,
-      source: 'snapshot',
+      label: fileName,
+      endedAtMs: snapshot.endedAtKnown !== false && Number.isFinite(Date.parse(snapshot.endedAt)) ? Date.parse(snapshot.endedAt) : undefined,
+      source: mode === 'live' ? 'snapshot' : 'replay',
+      participants: ourRefs,
       lockedConfig,
       scored: result.scored,
       draft: result.draft,
@@ -425,7 +503,7 @@ export function App() {
           }
           if (!res) return;
           if (res.status === 'collected' && res.snapshot) {
-            importSnapshotRef.current(res.snapshot, `LCU-${res.snapshot.matchId}`);
+            importSnapshotRef.current(res.snapshot, `实时结算 · ${res.snapshot.matchId}`, 'live');
           } else if (res.status === 'manual_review' && res.eligibility) {
             setIntakeError(res.eligibility.message);
           }
@@ -491,10 +569,9 @@ export function App() {
       if (!collector) return;
       const res = await collector.collectHistoricalMatch(gameId, {
         ourPuuid: historyPuuid ?? undefined,
-        assumeFiveStack: true,
       });
-      if (res.status === 'collected' && res.snapshot) {
-        importSnapshot(res.snapshot, `历史-${gameId}`);
+      if (res.snapshot && (res.status === 'collected' || res.eligibility?.reason === 'not_five_stack')) {
+        importSnapshotRef.current(res.snapshot, `历史 #${gameId}`);
       } else if (res.eligibility) {
         setIntakeError(res.eligibility.message);
       } else {
@@ -510,22 +587,25 @@ export function App() {
   const decide = (decision: ArbitrationDecision) => {
     const now = Date.now();
     const activeVoting = votingSessionRef.current;
-    if (activeVoting && activeVoting.getState().phase !== 'locked') {
-      activeVoting.noteDisconnected();
-      activeVoting.submitHostDecision(decision, now);
-    }
+    const current = currentRoundRef.current;
+    if (!current || current.card || !authorizeHostDecision(activeVoting, current.draft, decision, now)) return;
+    if (activeVoting) syncVoting(activeVoting);
     setRound((prev) => {
-      if (!prev || prev.card) return prev;
-      if (prev.deadlineMs !== null && now >= prev.deadlineMs) {
-        return finalizeActiveRound(prev, { kind: 'useDefault' }, true, now);
-      }
+      if (!prev || prev.card || prev.draft.matchId !== current.draft.matchId) return prev;
       return finalizeActiveRound(prev, decision, false, now);
     });
   };
 
   const resetSession = () => {
     setRound(null);
-    setRoundCounter(1);
+    currentRoundRef.current = null;
+    roundCounter.current = 1;
+    sessionStartedAt.current = Date.now();
+    latestLockedEnd.current = null;
+    latestLockedEndKnown.current = true;
+    launchedIds.current.clear();
+    setVotingState(null);
+    setDeliveryNotes({});
     setRounds([]);
     setConsecutiveLosses(0);
     setSelectedIndex(null);
@@ -534,6 +614,7 @@ export function App() {
     setIntakeError('');
     deliveredRoundRef.current.clear();
     votingSessionRef.current = null;
+    voteBinding.current = null;
     votingRoundIndexRef.current = null;
     setTab('desk');
   };
@@ -551,10 +632,13 @@ export function App() {
     return `推送状态：${res.send.status}，请直接复制上方收队战报纯文本。`;
   };
 
-  const selectedCard: VerdictCard | null =
+  const previewMode = selectedIndex === 0 && round && round.source !== 'snapshot' ? round.source : undefined;
+  const previewing = previewMode !== undefined;
+  const selectedCard: VerdictCard | null = previewing ? round?.card ?? null :
     rounds.find((item) => item.index === selectedIndex)?.card ?? null;
-  const arbitrating = Boolean(round && !round.card && round.draft.request);
-  const plainText = selectedCard ? verdictToPlainText(selectedCard) : '';
+  const canHostDecide = hostCanDecide(votingSessionRef.current);
+  const arbitrating = isRoundArbitrating(round);
+  const plainText = selectedCard ? verdictToPlainText(selectedCard, { mode: previewMode }) : '';
   const reportedYuan =
     Object.values(receipts).reduce<number>((sum, fen) => sum + (fen ?? 0), 0) / 100;
   const dueYuan = rounds.reduce((sum, item) => sum + item.card.totalPoolYuan, 0);
@@ -617,7 +701,7 @@ export function App() {
           >
             回到启动定额
           </button>
-          <button type="button" className="btn btn--ghost btn--small" onClick={resetSession}>
+          <button type="button" className="btn btn--ghost btn--small" onClick={resetSession} disabled={arbitrating}>
             重置本晚
           </button>
         </div>
@@ -708,17 +792,29 @@ export function App() {
               nativeMode={nativeMode}
               recentMatches={recentMatches}
               historyLoading={historyLoading}
+              canHostDecide={canHostDecide}
+              votingState={votingState}
+              deliveryNote={round ? deliveryNotes[round.index] ?? round.deliveryNote : ''}
+              canRecordReplay={Boolean(round?.source === 'replay' && lastCollectedSnapshot &&
+                canSupplementLiveMatch(lastCollectedSnapshot, supplementContext()))}
+              onRecordReplay={() => {
+                if (currentRoundRef.current?.source === 'replay' && lastCollectedSnapshot) {
+                  importSnapshot(lastCollectedSnapshot, round?.label ?? '补录对局', 'live');
+                }
+              }}
+              onSelectReplay={() => setSelectedIndex(0)}
               lastSnapshot={lastCollectedSnapshot}
               onLoadRecentHistory={loadRecentHistory}
               onCollectHistoryMatch={collectHistoryMatch}
               onStartScenario={startScenario}
-              onImportSnapshot={importSnapshot}
+              onImportSnapshot={(snapshot, label) => importSnapshot(asJsonReplay(snapshot), label)}
               onDecision={decide}
               onSelectRound={setSelectedIndex}
             />
           )}
           {tab === 'settings' && (
-            <SettingsPanel config={config} players={players} onApply={setConfig} />
+            <SettingsPanel config={config} players={players} locked={arbitrating}
+              onApply={(next) => applyRoundSettings(currentRoundRef.current, next, setConfig)} />
           )}
           {tab === 'ledger' && (
             <LedgerPanel
@@ -736,23 +832,22 @@ export function App() {
         <aside className="inspector" aria-label="KOOK 最终卡预览">
           <div className="inspector__head">
             <div>
-              <p className="eyebrow">KOOK / FINAL VERDICT</p>
-              <h2>唯一最终判决书</h2>
+              <h2>{previewMode === 'scenario' ? '演练判决' : previewing ? '复盘判决' : '唯一最终判决书'}</h2>
             </div>
             <span className={`badge ${config.kook ? 'badge--gold' : 'badge--quiet'}`}>
-              {config.kook ? '自动直推' : '剪贴板模式'}
+              {previewMode === 'scenario' ? '仅供演练' : previewing ? '仅供复盘' : config.kook ? '自动直推' : '剪贴板模式'}
             </span>
           </div>
-          <p className="inspector__lead">
-            每局仅锁定并推送一张最终判决书；下方为已锁定卡预览与转微信纯文本。
-          </p>
-
-          <TicketCard card={selectedCard} />
+          <TicketCard
+            card={selectedCard}
+            previewMode={previewMode}
+            deliveryNote={previewing ? round?.deliveryNote :
+              selectedIndex === null ? '' : deliveryNotes[selectedIndex] ?? '正在交付…'}
+          />
 
           <section className="inspector__section">
             <div className="card__head">
               <h3>剪贴板纯文本</h3>
-              <span className="mono">FALLBACK</span>
             </div>
             <textarea
               className="copytext mono"
@@ -827,6 +922,7 @@ export function App() {
               type="button"
               className="btn btn--ghost btn--small"
               onClick={() => decide({ kind: 'useDefault' })}
+              disabled={!canHostDecide}
             >
               维持默认
             </button>

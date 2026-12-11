@@ -286,3 +286,56 @@ test('当晚总账单：统计胜负、头号慈善家、实际到账最大赢�
     ['p2', 'p3'],
   );
 });
+
+test('固定档位精确覆盖 69.9、70.0、84.9、85.0、115.0、115.1', () => {
+  const score = (scores: number[]) => evaluateMatch({
+    matchId: 'boundary', won: true, scored: makeScored(scores),
+    config: defaultConfig, consecutiveLossesBefore: 0,
+  });
+  const draft = score([69.9, 70, 84.9, 85, 115.1]);
+  const card = resolveArbitration(draft, { kind: 'useDefault' });
+  assert.deepEqual(card.payments.map((p) => [p.payer.playerId, p.amountYuan]),
+    [['p1', 5], ['p2', 2], ['p3', 2]]);
+  assert.ok(card.payments.every((p) => p.eligibleRecipients[0]!.playerId === 'p5'));
+  assert.equal(score([69.9, 70, 84.9, 85, 115]).lockedCard?.totalPoolYuan, 0);
+});
+
+test('同分 MVP 与公审当事人按绝对表现、证据覆盖、稳定 ID 排序', () => {
+  const scored = makeScored([122, 122, 122, 62, 72]);
+  const settle = (won: boolean) => evaluateMatch({
+    matchId: 'ties', won, scored, config: defaultConfig, consecutiveLossesBefore: 0,
+  });
+  Object.assign(scored.scores[0]!, { absoluteScore: 68, evidenceCoverage: 1 });
+  Object.assign(scored.scores[1]!, { absoluteScore: 76, evidenceCoverage: .87 });
+  Object.assign(scored.scores[2]!, { absoluteScore: 76, evidenceCoverage: .95 });
+  const mvp = settle(true).request;
+  assert.equal(mvp?.kind === 'exemption' && mvp.mvp.playerId, 'p3');
+  scored.scores[1]!.evidenceCoverage = .95;
+  scored.scores.reverse();
+  const same = settle(true).request;
+  assert.equal(same?.kind === 'exemption' && same.mvp.playerId, 'p2');
+  const fourth = scored.scores.find((p) => p.playerId === 'p4')!;
+  const fifth = scored.scores.find((p) => p.playerId === 'p5')!;
+  Object.assign(fourth, { absoluteScore: 30, evidenceCoverage: .85 });
+  Object.assign(fifth, { normalizedScore: 62, absoluteScore: 26, evidenceCoverage: .88 });
+  assert.equal(settle(false).subject?.playerId, 'p5');
+  fifth.absoluteScore = 30;
+  assert.equal(settle(false).subject?.playerId, 'p5');
+  fifth.evidenceCoverage = .85;
+  assert.equal(settle(false).subject?.playerId, 'p4');
+});
+
+test('证据不足先锁 0 元复盘卡并保留评分，最终卡无法用仲裁覆写', () => {
+  const scored = makeScored([122, 120, 110, 62, 86]);
+  scored.algorithmVersion = 'v2';
+  scored.billingEligibility = { eligible: false, roleConflict: true, reasons: ['分路证据冲突'] };
+  const draft = evaluateMatch({
+    matchId: 'gate', won: false, scored, config: defaultConfig, consecutiveLossesBefore: 2,
+  });
+  assert.equal(draft.request, null);
+  assert.equal(draft.nextConsecutiveLosses, 3);
+  assert.equal(draft.lockedCard?.title, '证据不足 · 0 元免单');
+  assert.equal(draft.lockedCard?.evidenceNotice, '分路证据冲突');
+  assert.equal(draft.lockedCard?.scoreBoard?.length, 5);
+  assert.equal(resolveArbitration(draft, { kind: 'unanimousApproval' }).totalPoolYuan, 0);
+});

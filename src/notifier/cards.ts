@@ -1,5 +1,6 @@
+import { playerDisplayName } from '../shared';
 /** KOOK CardMessage 纯构造函数：只消费 src/shared 的锁定账单类型，不发请求、不读配置。 */
-import type { AppConfig, MatchPlayerRef, NightLedger, VerdictCard, VerdictKind } from '../shared';
+import type { AppConfig, MatchPlayerRef, NightLedger, PlayerScore, VerdictCard, VerdictKind } from '../shared';
 
 export const KOOK_MESSAGE_CREATE_URL = 'https://www.kookapp.cn/api/v3/message/create';
 export const KOOK_MESSAGE_UPDATE_URL = 'https://www.kookapp.cn/api/v3/message/update';
@@ -78,7 +79,20 @@ export function escapeKMarkdown(text: string): string {
 export function payerLabel(payer: MatchPlayerRef, userIdsByPlayerId: KookUserMap): string {
   const id = userIdsByPlayerId[payer.playerId];
   if (typeof id === 'string' && /^\d+$/.test(id)) return `(met)${id}(met)`;
-  return escapeKMarkdown(payer.displayName);
+  return escapeKMarkdown(playerDisplayName(payer.displayName));
+}
+
+const ROLE_NAME = { TOP: '上单', JUNGLE: '打野', MIDDLE: '中单', BOTTOM: 'AD', UTILITY: '辅助' };
+
+export function scoreBoardLines(scores: PlayerScore[]): string[] {
+  return scores.slice(0, 5).map((player) => {
+    const score = player.normalizedScore;
+    const tier = score > 115 ? '大腿' : score >= 85 ? '安全区' : score >= 70 ? '微躺' : '突破口';
+    const reasons = player.reasons;
+    const reason = reasons?.find((r) => score < 85 ? r.endsWith('扣分') : r.endsWith('加分')) ??
+      reasons?.[0] ?? (player.isolatedDeathAtMs !== null ? '终局孤身脱节' : '综合分路表现');
+    return `${player.roleKnown === false ? '分路待核' : ROLE_NAME[player.role]} · ${playerDisplayName(player.displayName)}${player.champion ? `（${truncate(player.champion, 24)}）` : ''} · ${score.toFixed(1)} · ${tier}${player.hasImmunity ? ' / 免死' : ''} · ${truncate(reason, 60)}`;
+  });
 }
 
 interface DraftModule {
@@ -126,7 +140,7 @@ function paymentLines(card: VerdictCard, userIdsByPlayerId: KookUserMap): string
   if (card.payments.length === 0) return ['本局免单，无红包指令（0 元）。'];
   return card.payments.map((payment) => {
     const recipients = payment.eligibleRecipients
-      .map((p) => escapeKMarkdown(p.displayName))
+      .map((p) => escapeKMarkdown(playerDisplayName(p.displayName)))
       .join('、');
     return `付款人 ${payerLabel(payment.payer, userIdsByPlayerId)} 发 ¥${formatYuan(payment.amountYuan)} / ${payment.packetCount} 包，限 ${recipients} 抢`;
   });
@@ -139,15 +153,23 @@ export function buildVerdictCardMessage(
 ): KookCardMessage {
   const fixed: DraftModule[] = [
     { kind: 'header', textType: 'plain-text', content: truncate(card.title, KOOK_HEADER_MAX), optional: false },
-    { kind: 'section', textType: 'plain-text', content: `${card.won ? '胜局' : '败局'} · 本局唯一最终判决书`, optional: false },
+    { kind: 'section', textType: 'plain-text', content: `${card.resultKnown === false ? '胜负待核' : card.won ? '胜局' : '败局'} · 本局唯一最终判决书${card.algorithmVersion ? ` · ${card.algorithmVersion.toUpperCase()}` : ''}`, optional: false },
   ];
+  if (card.evidenceNotice) fixed.push({
+    kind: 'section', textType: 'plain-text',
+    content: `证据不足 · ${truncate(card.evidenceNotice, 480)}`, optional: false,
+  });
+  if (card.scoreBoard?.length) fixed.push({
+    kind: 'section', textType: 'plain-text',
+    content: ['五人评分与依据', ...scoreBoardLines(card.scoreBoard)].join('\n'), optional: false,
+  });
   const optional: DraftModule[] = [
     { kind: 'section', textType: 'plain-text', content: `核心简评：${card.summary}`, optional: true },
     {
       kind: 'section',
       textType: 'plain-text',
       content: card.exemptedPlayer
-        ? `豁免结果：${card.exemptedPlayer.displayName} 已由 MVP 豁免，奖池直接减少对应金额，其余付款人不补差价。`
+        ? `豁免结果：${playerDisplayName(card.exemptedPlayer.displayName)} 已由 MVP 豁免，奖池直接减少对应金额，其余付款人不补差价。`
         : '豁免结果：本局无人使用豁免牌。',
       optional: true,
     },
@@ -178,8 +200,8 @@ export function buildNightLedgerCardMessage(ledger: NightLedger): KookCardMessag
   const receiptsKnown = reported.length === ledger.players.length && ledger.players.length > 0;
   const missing = ledger.players.length - reported.length;
   const partial = !receiptsKnown && reported.length > 0;
-  const winnerNames = ledger.biggestWinners.map((p) => p.displayName).join('、');
-  const payerNames = ledger.topPayers.map((p) => p.displayName).join('、');
+  const winnerNames = ledger.biggestWinners.map((p) => playerDisplayName(p.displayName)).join('、');
+  const payerNames = ledger.topPayers.map((p) => playerDisplayName(p.displayName)).join('、');
   const drafts: DraftModule[] = [
     { kind: 'header', textType: 'plain-text', content: truncate('今晚总账单 · 收队战报', KOOK_HEADER_MAX), optional: false },
     {
@@ -220,7 +242,7 @@ export function buildNightLedgerCardMessage(ledger: NightLedger): KookCardMessag
       kind: 'section',
       textType: 'plain-text',
       content: `全员累计应发：${ledger.players
-        .map((p) => `${p.displayName} ¥${formatYuan(p.paidYuan)}（实际到账 ${p.receivedFen === null ? '未知' : `¥${formatYuan(p.receivedFen / 100)}`}）`)
+        .map((p) => `${playerDisplayName(p.displayName)} ¥${formatYuan(p.paidYuan)}（实际到账 ${p.receivedFen === null ? '未知' : `¥${formatYuan(p.receivedFen / 100)}`}）`)
         .join('；')}`,
       optional: true,
     },
@@ -240,6 +262,7 @@ export interface VotingCardSpec {
   title: string;
   lines: string[];
   buttons: VotingCardButton[];
+  scoreBoard?: PlayerScore[];
   theme?: KookCardTheme;
 }
 
@@ -252,9 +275,13 @@ export function buildVotingCardMessage(spec: VotingCardSpec): KookCardMessage {
     { type: 'header', text: { type: 'plain-text', content: truncate(spec.title, KOOK_HEADER_MAX) } },
     ...spec.lines.map((line): KookModule => ({
       type: 'section',
-      text: { type: 'plain-text', content: truncate(line, 1000) },
+      text: { type: 'plain-text', content: truncate(line, 520) },
     })),
   ];
+  if (spec.scoreBoard?.length) modules.push({
+    type: 'section',
+    text: { type: 'plain-text', content: ['五人评分与依据', ...scoreBoardLines(spec.scoreBoard)].join('\n') },
+  });
   for (let i = 0; i < spec.buttons.length; i += KOOK_BUTTONS_PER_GROUP) {
     modules.push({
       type: 'action-group',

@@ -17,6 +17,23 @@ export interface PlayerStats {
   /** Fraction in [0, 1]. */
   killParticipation: number | null;
   epicMonsterParticipation: number | null;
+  damageSelfMitigated?: number | null;
+  damageDealtToObjectives?: number | null;
+  wardsPlaced?: number | null;
+  wardsKilled?: number | null;
+  controlWardsBought?: number | null;
+  minionsKilled?: number | null;
+  neutralMinionsKilled?: number | null;
+  champLevel?: number | null;
+  timeDeadSeconds?: number | null;
+  turretKills?: number | null;
+  /** Weighted total across both teams, using the same units as participation. */
+  epicMonsterOpportunities?: number | null;
+  /** Number of encounters. A wave of Void Grubs is a single encounter. */
+  epicMonsterOpportunityCount?: number | null;
+  epicMonsterParticipationComplete?: boolean;
+  epicMonsterSource?: 'timeline' | 'challenges';
+  missingKda?: ('kills' | 'deaths' | 'assists')[];
   challenges: Record<string, number | boolean> | null;
 }
 
@@ -25,6 +42,8 @@ export interface MatchPlayer {
   playerId: string;
   displayName: string;
   participantId: number;
+  /** False when the provider identity could not be joined to the timeline. */
+  participantIdKnown?: boolean;
   teamId: TeamId;
   role: Role | null;
   champion: string;
@@ -56,6 +75,8 @@ export type TimelineEvent =
       timestampMs: number;
       victimId: number;
       killerId: number | null;
+      /** False if the source omitted the killer field, as opposed to an explicit execution. */
+      killerIdKnown?: boolean;
       assistingParticipantIds: number[] | null;
       position: MapPosition | null;
     }
@@ -96,13 +117,21 @@ export interface TimelineData {
 
 export interface MatchSnapshot {
   matchId: string;
+  origin?: 'live-lobby' | 'lcu-history' | 'json-import';
+  premadeVerified?: boolean;
+  premadeVerifiedAt?: number;
+  anonymized?: boolean;
+  demonstration?: boolean;
   endedAt: string;
+  endedAtKnown?: boolean;
   durationMs: number;
   mapId: number;
   gameMode: string;
   queueId: number | null;
   ourTeamId: TeamId;
   winningTeamId: TeamId;
+  winningTeamKnown?: boolean;
+  ourTeamKnown?: boolean;
   /** Captured in the lobby before the match. Null means party membership is unknown. */
   premadePlayerIds: string[] | null;
   players: MatchPlayer[];

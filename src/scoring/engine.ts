@@ -1,238 +1,400 @@
+import { compareCulprit, compareMvp, evaluateMatch, resolveArbitration } from '../billing/rules';
 import {
-  ROLES,
-  type AppConfig,
-  type MatchPlayer,
-  type MatchSnapshot,
-  type PlayerScore,
-  type Role,
-  type ScoredMatch,
+  AppConfigSchema, ROLES, type AppConfig, type CalibrationMetric, type MatchPlayer, type MatchSnapshot,
+  type PlayerScore, type Role, type ScoreDimension, type ScoredMatch, type ScoringVersion, type TimelineEvent,
 } from '../shared';
-import {
-  analyzeTimeline,
-  getLatestExperienceByParticipant,
-  type TimelineAnalysisOptions,
-} from './timeline';
-import { resolveRoleWeights } from './weights';
+import { ARCHETYPE_LABELS, championName, findArchetype } from './archetypes';
+import { scoreMatchV1 } from './engine-v1';
+import { buildMetrics, clamp, teamContext, type Bounds, type Metric } from './metrics';
+import { resolveTeamRoles } from './roles';
+import { analyzeTimeline, formatMatchClock, type TimelineAnalysisOptions } from './timeline';
+import { CORE_WEIGHTS, SPECIALTY_WEIGHT, SPECIALTY_WEIGHTS, type V2Weights } from './weights';
+
+export { normalizeTeamScores } from './engine-v1';
 
 export interface ScoringOptions extends TimelineAnalysisOptions {
+  version?: ScoringVersion;
   roleWeights?: AppConfig['roleWeights'];
+  roleCalibration?: AppConfig['roleCalibration'];
+  mvpExemption?: boolean;
+  billingConfig?: Pick<AppConfig, 'amounts' | 'features'>;
+  consecutiveLossesBefore?: number;
 }
 
-interface MetricSnapshot {
-  goldDiff: number | null;
-  xpDiff: number | null;
-  turretDamage: number | null;
-  damageTakenShare: number | null;
-  epicMonsterParticipation: number | null;
-  killParticipation: number | null;
-  damagePerGold: number | null;
-  damageToChampions: number | null;
-  damageShare: number | null;
-  survival: number | null;
-  visionScore: number | null;
-  crowdControlSeconds: number | null;
-  allySupport: number | null;
-  kda: number | null;
+const ABS_WEIGHT = .72;
+const PAIR_WEIGHT = 1 - ABS_WEIGHT;
+const MIN_COVERAGE = .65;
+const DEFAULT_BILLING = AppConfigSchema.parse({});
+const UNRESOLVED_WEIGHTS = { participation: .36, kda: .32, survival: .32 };
+
+type Range = [low: number, point: number, high: number];
+
+interface Assessment {
+  player: MatchPlayer;
+  role?: Role;
+  archetype?: ReturnType<typeof findArchetype>;
+  metrics: ReturnType<typeof buildMetrics>;
 }
 
-const METRIC_BASELINES: Record<keyof MetricSnapshot, number> = {
-  goldDiff: 2500,
-  xpDiff: 2000,
-  turretDamage: 2500,
-  damageTakenShare: 0.12,
-  epicMonsterParticipation: 2,
-  killParticipation: 0.25,
-  damagePerGold: 0.8,
-  damageToChampions: 8000,
-  damageShare: 0.12,
-  survival: 0.4,
-  visionScore: 18,
-  crowdControlSeconds: 18,
-  allySupport: 1200,
-  kda: 2.5,
-};
-
-function sumNullable(values: (number | null)[]): number {
-  return values.reduce<number>((sum, value) => sum + (value ?? 0), 0);
+interface RatedPlayer {
+  assessment: Assessment;
+  raw: Range;
+  absolute: Range;
+  coverage: number;
+  dimensions: ScoreDimension[];
 }
 
-function buildMetricSnapshot(
-  player: MatchPlayer,
-  teamTotalDamage: number,
-  teamTotalTaken: number,
-  durationMinutes: number,
-  xpByParticipant: Map<number, number>,
-): MetricSnapshot {
-  const { stats } = player;
-  const kda = (stats.kills + stats.assists * 0.85) / Math.max(1, stats.deaths);
-  const deathsPer10Min = stats.deaths / Math.max(0.5, durationMinutes / 10);
-  const survival = 1 / (1 + deathsPer10Min * 0.45);
-  const damageShare =
-    typeof stats.challenges?.teamDamagePercentage === 'number'
-      ? stats.challenges.teamDamagePercentage
-      : stats.damageToChampions !== null && teamTotalDamage > 0
-        ? stats.damageToChampions / teamTotalDamage
-        : null;
-  const damageTakenShare =
-    stats.damageTaken !== null && teamTotalTaken > 0
-      ? stats.damageTaken / teamTotalTaken
-      : null;
-  const damagePerGold =
-    stats.damageToChampions !== null && stats.goldEarned !== null && stats.goldEarned > 0
-      ? stats.damageToChampions / stats.goldEarned
-      : null;
-  const allySupport =
-    stats.allyHealing !== null || stats.allyShielding !== null
-      ? (stats.allyHealing ?? 0) + (stats.allyShielding ?? 0)
-      : null;
+function evaluatePlayer(item: Assessment, opponent: Assessment | undefined, options: ScoringOptions): RatedPlayer {
+  const calibration = item.role ? options.roleCalibration?.[item.role] : undefined;
+  const raw: Range = [0, 0, 0];
+  const absolute: Range = [0, 0, 0];
+  const dimensions: ScoreDimension[] = [];
+  let coverage = 0;
 
-  return {
-    goldDiff: stats.goldEarned,
-    xpDiff: xpByParticipant.get(player.participantId) ?? null,
-    turretDamage: stats.turretDamage,
-    damageTakenShare,
-    epicMonsterParticipation: stats.epicMonsterParticipation,
-    killParticipation: stats.killParticipation,
-    damagePerGold,
-    damageToChampions: stats.damageToChampions,
-    damageShare,
-    survival,
-    visionScore: stats.visionScore,
-    crowdControlSeconds: stats.crowdControlSeconds,
-    allySupport,
-    kda,
-  };
-}
+  function scoreGroup(weights: V2Weights, budget: number, specialty: boolean) {
+    for (const [metric, fraction] of Object.entries(weights) as [CalibrationMetric, number][]) {
+      const mine = item.metrics[metric];
+      const rival = opponent?.metrics[metric];
+      const weight = fraction * budget;
+      const distinctSpecialty = specialty && item.archetype !== opponent?.archetype;
+      const canPair = Boolean(rival && !mine.absoluteOnly && !distinctSpecialty);
+      const differentBasis = canPair && rival?.basis !== mine.basis;
+      const expectsPair = canPair && !differentBasis;
+      const baseline = mine.expected * (calibration?.baselines?.[metric] ?? 1);
+      const observed = mine.value !== null;
+      const absBounds = absoluteBounds(mine, baseline);
+      const hasKnownLower = !observed && Boolean(mine.rawIsLowerBound) && mine.valueBounds[0] > 0;
+      const absPoint = observed ? standardize(mine, baseline) : hasKnownLower ? clamp(0, absBounds[0], absBounds[1]) : 0;
+      const abs = observed || hasKnownLower ? absPoint : null;
+      const pair = expectsPair && observed && rival?.value != null ? compare(mine, rival, baseline) : null;
 
-/** 比较我方与敌方同路单项指标，返回 [-1, 1] 之间的平滑优势分。 */
-function compareMetric(
-  key: keyof MetricSnapshot,
-  mine: number | null,
-  opponent: number | null,
-): number | null {
-  if (mine === null) return null;
-  const baseline = METRIC_BASELINES[key];
-  if (opponent === null) {
-    return Math.tanh((mine - baseline) / Math.max(baseline, 1e-6));
-  }
-  const scale = Math.max(baseline, (Math.abs(mine) + Math.abs(opponent)) * 0.5);
-  return Math.tanh((mine - opponent) / scale);
-}
+      const absFactor = expectsPair ? ABS_WEIGHT : 1;
+      const contribution = weight * (absPoint * absFactor + (pair ?? 0) * PAIR_WEIGHT);
+      const [absLow, absHigh] = encompass(absBounds, absPoint);
+      const [pairLow, pairHigh] = expectsPair ? encompass(comparisonBounds(mine, rival!, baseline), pair ?? 0) : [0, 0];
+      raw[0] += weight * (absLow * absFactor + PAIR_WEIGHT * pairLow);
+      raw[1] += contribution;
+      raw[2] += weight * (absHigh * absFactor + PAIR_WEIGHT * pairHigh);
+      absolute[0] += weight * absLow;
+      absolute[1] += weight * absPoint;
+      absolute[2] += weight * absHigh;
+      const absCredit = observed ? 1 : hasKnownLower ? clamp(1 - (absHigh - absLow) / 2, 0, 1) : 0;
+      coverage += weight * (expectsPair && pair === null ? absCredit * ABS_WEIGHT : absCredit);
 
-/**
- * 队内 100 分归一化：
- * - 我方 5 人均分严格固定为 100（总分 500）。
- * - 对离群原始分使用 tanh 软限幅，避免单人极端数据导致其余 4 人得分集体塌缩。
- */
-export function normalizeTeamScores(rawScores: number[]): number[] {
-  if (rawScores.length === 0) return [];
-  const mean = rawScores.reduce((sum, v) => sum + v, 0) / rawScores.length;
-  const centered = rawScores.map((v) => v - mean);
-
-  // 将对位优势差平滑映射至合理分差区间（单人偏离约在 ±38 内，既能拉开 >115 / <70，又防极端塌缩）。
-  const softMapped = centered.map((delta) => 38 * Math.tanh(delta * 1.45));
-  const mappedMean = softMapped.reduce((sum, v) => sum + v, 0) / softMapped.length;
-  const exact = softMapped.map((v) => 100 + (v - mappedMean));
-
-  // 四舍五入到 1 位小数，并把舍入尾差补给绝对偏离最小的项，保证均分严格 = 100.0。
-  const rounded = exact.map((v) => Math.round(v * 10) / 10);
-  const diffTenths = Math.round((rawScores.length * 100 - rounded.reduce((s, v) => s + v, 0)) * 10);
-  if (diffTenths !== 0) {
-    let adjustIndex = 0;
-    let bestDelta = Infinity;
-    for (let i = 0; i < exact.length; i += 1) {
-      const d = Math.abs(exact[i]! - 100);
-      if (d < bestDelta) {
-        bestDelta = d;
-        adjustIndex = i;
-      }
+      const label = specialty ? `${mine.label} · 专长` : mine.label;
+      dimensions.push({
+        key: specialty ? `${metric}-specialty` : metric, label, weight,
+        absolute: abs, laneAdvantage: pair, contribution, ourValue: mine.raw, enemyValue: rival?.raw ?? null,
+        ...(mine.rawIsLowerBound ? { ourValueIsLowerBound: true } : {}),
+        ...(rival?.rawIsLowerBound ? { enemyValueIsLowerBound: true } : {}),
+        unit: mine.unit, evidence: !observed ? 'missing' : differentBasis || distinctSpecialty
+          ? 'differentBasis' : pair !== null ? 'paired' : expectsPair ? 'opponentMissing' : 'absolute',
+      });
     }
-    rounded[adjustIndex] = Math.round((rounded[adjustIndex]! * 10 + diffTenths)) / 10;
   }
-  return rounded;
+
+  const core = item.role ? CORE_WEIGHTS[item.role] : UNRESOLVED_WEIGHTS;
+  scoreGroup(core, item.archetype ? 1 - SPECIALTY_WEIGHT : 1, false);
+  if (item.archetype) scoreGroup(SPECIALTY_WEIGHTS[item.archetype], SPECIALTY_WEIGHT, true);
+  const adjust = (range: Range) => range.map((score) =>
+    clamp(score * (calibration?.scale ?? 1) + (calibration?.offset ?? 0))) as Range;
+  return { assessment: item, raw: adjust(raw), absolute: adjust(absolute), coverage: clamp(coverage, 0, 1), dimensions };
 }
 
-function inferRole(player: MatchPlayer, usedRoles: Set<Role>): Role {
-  if (player.role && !usedRoles.has(player.role)) return player.role;
-  const fallback = ROLES.find((role) => !usedRoles.has(role));
-  return player.role ?? fallback ?? 'MIDDLE';
+const encompass = ([low, high]: Bounds, point: number): Bounds =>
+  [Math.min(low, point), Math.max(high, point)];
+
+function standardizeValue(value: number, baseline: number) {
+  return Math.tanh(1.65 * (value / baseline - 1));
+}
+
+function standardize(metric: Metric, baseline: number) {
+  const value = standardizeValue(metric.value!, baseline) * metric.opportunity;
+  return value > 0 ? value * (metric.positiveCap ?? 1) : value;
+}
+
+function compareValues(mine: number, rival: number, baseline: number) {
+  // The finite normalized difference tends to ±2 as either legal input grows without bound.
+  if (mine === Infinity) return Math.tanh(2);
+  if (rival === Infinity) return Math.tanh(-2);
+  return Math.tanh((mine - rival) / Math.max(baseline, mine / 2 + rival / 2));
+}
+
+function compare(mine: Metric, rival: Metric, baseline: number) {
+  const difference = compareValues(mine.value!, rival.value!, baseline) *
+    Math.min(mine.opportunity, rival.opportunity);
+  return difference * ((difference > 0 ? mine : rival).positiveCap ?? 1);
+}
+
+function opportunities(metric: Metric): Bounds {
+  return metric.opportunityBounds ?? [metric.opportunity, metric.opportunity];
+}
+
+function caps(metric: Metric): Bounds {
+  return [metric.minimumPositiveCap ?? metric.positiveCap ?? 1, metric.maximumPositiveCap ?? metric.positiveCap ?? 1];
+}
+
+function absoluteBounds(metric: Metric, baseline: number): Bounds {
+  const [low, high] = metric.valueBounds.map((value) => standardizeValue(value, baseline)) as [number, number];
+  const [oppLow, oppHigh] = opportunities(metric);
+  const [capLow, capHigh] = caps(metric);
+  return [low * (low < 0 ? oppHigh : oppLow * capLow), high * (high < 0 ? oppLow : oppHigh * capHigh)];
+}
+
+function comparisonBounds(mine: Metric, rival: Metric, baseline: number): Bounds {
+  // Holding the baseline fixed, comparison increases with my input and decreases with the opponent's.
+  const low = compareValues(mine.valueBounds[0], rival.valueBounds[1], baseline);
+  const high = compareValues(mine.valueBounds[1], rival.valueBounds[0], baseline);
+  const [mineOppLow, mineOppHigh] = opportunities(mine);
+  const [rivalOppLow, rivalOppHigh] = opportunities(rival);
+  const oppLow = Math.min(mineOppLow, rivalOppLow);
+  const oppHigh = Math.min(mineOppHigh, rivalOppHigh);
+  const [mineCapLow, mineCapHigh] = caps(mine);
+  const [rivalCapLow, rivalCapHigh] = caps(rival);
+  return [
+    low * (low < 0 ? oppHigh * rivalCapHigh : oppLow * mineCapLow),
+    high * (high < 0 ? oppLow * rivalCapLow : oppHigh * mineCapHigh),
+  ];
+}
+
+interface Point {
+  raw: number;
+  absolute: number;
 }
 
 /**
- * 五路对位评分引擎主入口：消费 MatchSnapshot，产出共享契约 ScoredMatch。
+ * Pairwise differences are transferred symmetrically, so the sum is always 100 × team size.
+ * A lower player's own absolute performance caps what that player can lose to each teammate.
+ * For each input, its score is monotone in its own raw/absolute values and antitone in rivals'.
  */
+function normalized(points: Point[], won: boolean): number[] {
+  const deltas = points.map(() => 0);
+  for (let i = 0; i < points.length; i += 1) {
+    for (let j = i + 1; j < points.length; j += 1) {
+      const a = points[i]!;
+      const b = points[j]!;
+      const lower = a.raw >= b.raw ? b : a;
+      const weakness = clamp(((won ? .16 : -.04) - lower.absolute) / (won ? .51 : .44), 0, 1);
+      const cap = 15 + (won ? 56 : 43) * weakness;
+      const transfer = clamp((a.raw - b.raw) * (won ? 112 : 100), -cap, cap);
+      deltas[i]! += transfer;
+      deltas[j]! -= transfer;
+    }
+  }
+  return deltas.map((d) => 100 + d / Math.max(1, points.length - 1));
+}
+
+function roundTeam(values: number[]) {
+  const tenths = values.map((value) => Math.floor(value * 10 + 1e-8));
+  const remaining = values.length * 1000 - tenths.reduce((sum, value) => sum + value, 0);
+  const priority = values.map((value, i) => ({ i, rest: value * 10 - tenths[i]! }))
+    .sort((a, b) => b.rest - a.rest || a.i - b.i);
+  for (const { i } of priority.slice(0, remaining)) tenths[i]! += 1;
+  return tenths.map((value) => value / 10);
+}
+
+function rankBounds(values: RatedPlayer[], won: boolean): [number, number][] {
+  return values.map((_, i) => {
+    const extreme = (endpoint: 0 | 2) => normalized(values.map((p, j) => {
+      const end = i === j ? endpoint : 2 - endpoint;
+      return { raw: p.raw[end]!, absolute: p.absolute[end]! };
+    }), won)[i]!;
+    // Largest-remainder rounding places each result between its floor/ceiling tenths.
+    return [Math.floor(extreme(0) * 10) / 10, Math.ceil(extreme(2) * 10) / 10];
+  });
+}
+
+const point = (p: RatedPlayer): Point => ({ raw: p.raw[1], absolute: p.absolute[1] });
+const payerTier = (score: number) => score >= 85 ? 0 : score >= 70 ? 1 : 2;
+
+function settlementMayChange(
+  bounds: Bounds[], scores: PlayerScore[], won: boolean, draft: ReturnType<typeof evaluateMatch>,
+): boolean {
+  if (draft.kind === 'fuse') return false;
+  const entries = scores.map((score, i) => ({ score, bound: bounds[i]! }));
+  const eligible = entries.filter(({ score }) => !score.hasImmunity);
+
+  if (won) {
+    const receivers = entries.filter(({ bound }) => bound[1] > 115);
+    if (!eligible.some(({ score, bound }) => bound[0] < 85 &&
+        receivers.some((receiver) => receiver.score !== score))) return false;
+
+    if (entries.some(({ bound }) => bound[0] <= 115 && bound[1] > 115)) return true;
+    if (eligible.some(({ bound }) => payerTier(bound[0]) !== payerTier(bound[1]))) return true;
+    const request = draft.request;
+    if (request?.kind !== 'exemption') return false;
+    const first = entries.find(({ score }) => score.playerId === request.mvp.playerId)!;
+    return receivers.some((other) => other !== first && other.bound[1] >= first.bound[0]);
+  }
+
+  const possibleLow = eligible.filter(({ bound }) => bound[0] < 70);
+  const lowAtPoint = eligible.filter(({ score }) => score.normalizedScore < 70)
+    .sort((a, b) => compareCulprit(a.score, b.score))[0];
+  if (lowAtPoint) {
+    return lowAtPoint.bound[1] >= 70 ||
+      possibleLow.some((other) => other !== lowAtPoint && other.bound[0] <= lowAtPoint.bound[1]);
+  }
+
+  const isolated = eligible.filter(({ score }) => score.isolatedDeathAtMs !== null)
+    .sort((a, b) => a.score.isolatedDeathAtMs! - b.score.isolatedDeathAtMs! || compareCulprit(a.score, b.score));
+  const first = isolated[0];
+  if (!first) return possibleLow.length > 0;
+  if (first.bound[0] <= 115 && first.bound[1] > 115) return true;
+  if (possibleLow.some((other) => other !== first || draft.kind !== 'atonement')) return true;
+  return isolated.slice(1).some((other) => other.score.isolatedDeathAtMs === first.score.isolatedDeathAtMs &&
+    other.bound[0] <= first.bound[1]);
+}
+
+function settlementSignature(draft: ReturnType<typeof evaluateMatch>): string {
+  const request = draft.request;
+  const card = resolveArbitration(draft, { kind: request?.kind === 'unanimousVote' ? 'unanimousApproval' : 'useDefault' });
+  return JSON.stringify({
+    kind: draft.kind,
+    request: request?.kind === 'unanimousVote' ? [request.verdict, request.subject.playerId] :
+      request?.kind === 'exemption' ? [request.kind, request.mvp.playerId, request.candidates.map((p) => p.playerId)] : null,
+    payments: card.payments.map((p) => [p.payer.playerId, p.eligibleRecipients.map((r) => r.playerId), p.amountYuan, p.packetCount]),
+  });
+}
+
+function evidenceSensitivity(
+  match: MatchSnapshot, scores: PlayerScore[], rated: RatedPlayer[], won: boolean,
+  uncertainImmunity: Set<number>, options: ScoringOptions,
+): string[] {
+  const uncertain = rated.flatMap((p, i) => !scores[i]!.hasImmunity &&
+    uncertainImmunity.has(p.assessment.player.participantId) ? [i] : []);
+  const hasRanges = rated.some((p) => p.raw[2] - p.raw[0] > 1e-12 || p.absolute[2] - p.absolute[0] > 1e-12);
+  if (uncertain.length === 0 && !hasRanges) return [];
+
+  const baseConfig = options.billingConfig ?? DEFAULT_BILLING;
+  const config = { ...baseConfig, features: {
+    ...baseConfig.features,
+    mvpExemption: options.mvpExemption ?? baseConfig.features.mvpExemption,
+    highlightImmunity: options.highlightImmunity ?? baseConfig.features.highlightImmunity,
+  } };
+  const build = (scores: PlayerScore[]) => evaluateMatch({
+    matchId: match.matchId, won, scored: { scores, highlights: [] }, config,
+    consecutiveLossesBefore: options.consecutiveLossesBefore ?? 0, nowMs: 0,
+  });
+  const base = build(scores);
+  const signature = settlementSignature(base);
+  const bounds = hasRanges ? rankBounds(rated, won) : null;
+  const reasons = new Set<string>();
+  for (let mask = 0; mask < 2 ** uncertain.length; mask++) {
+    const scenario = scores.slice();
+    for (const [bit, i] of uncertain.entries()) {
+      if (mask & (1 << bit)) scenario[i] = { ...scenario[i]!, hasImmunity: true };
+    }
+    const draft = mask === 0 ? base : build(scenario);
+    if (bounds && settlementMayChange(bounds, scenario, won, draft)) {
+      reasons.add('缺项上下界会改变实际计费或仲裁对象');
+    }
+    if (mask !== 0 && settlementSignature(draft) !== signature) {
+      reasons.add('抢龙免死资格待核，会改变实际计费或仲裁对象');
+    }
+  }
+  return [...reasons];
+}
+
+function sortEvents(a: TimelineEvent, b: TimelineEvent): number {
+  const id = (event: TimelineEvent) => 'victimId' in event ? event.victimId :
+    'participantId' in event ? event.participantId : 'killerId' in event ? event.killerId ?? 0 : 0;
+  return a.timestampMs - b.timestampMs || compareId(a.type, b.type) || id(a) - id(b);
+}
+
+function assessTeam(match: MatchSnapshot, players: MatchPlayer[]): Assessment[] {
+  const roles = resolveTeamRoles(players);
+  const context = teamContext(match, players);
+  return players.map((player) => {
+    const role = roles.get(player);
+    const archetype = role && findArchetype(role, player.champion);
+    return { player, role, archetype, metrics: buildMetrics(match, player, role ?? 'MIDDLE', archetype, context) };
+  }).sort((a, b) => (a.role ? ROLES.indexOf(a.role) : ROLES.length) -
+    (b.role ? ROLES.indexOf(b.role) : ROLES.length) || compareId(a.player.playerId, b.player.playerId));
+}
+
+function compareId(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 export function scoreMatch(match: MatchSnapshot, options: ScoringOptions = {}): ScoredMatch {
-  const ourPlayers = match.players.filter((player) => player.teamId === match.ourTeamId);
-  const enemyPlayers = match.players.filter((player) => player.teamId !== match.ourTeamId);
-  if (ourPlayers.length === 0) {
-    return { scores: [], highlights: [] };
+  const validTeam = (team: number) => team === 100 || team === 200;
+  const knownTeams = match.ourTeamKnown !== false && match.winningTeamKnown !== false &&
+    validTeam(match.ourTeamId) && validTeam(match.winningTeamId) &&
+    match.players.every((p) => validTeam(p.teamId));
+  if (options.version === 'v1') {
+    const replay = scoreMatchV1(match, options);
+    return knownTeams ? replay : { ...replay, resultKnown: false, billingEligibility: {
+      eligible: false, roleConflict: false, reasons: ['无法核实我方阵营或胜负'],
+    } };
   }
 
-  const durationMinutes = Math.max(1, match.durationMs / 60_000);
-  const ourTotalDamage = sumNullable(ourPlayers.map((p) => p.stats.damageToChampions));
-  const ourTotalTaken = sumNullable(ourPlayers.map((p) => p.stats.damageTaken));
-  const enemyTotalDamage = sumNullable(enemyPlayers.map((p) => p.stats.damageToChampions));
-  const enemyTotalTaken = sumNullable(enemyPlayers.map((p) => p.stats.damageTaken));
-
-  const xpByParticipant = getLatestExperienceByParticipant(match.timeline);
-  const roleWeights = resolveRoleWeights(options.roleWeights);
-  const timelineResult = analyzeTimeline(match, options);
-
-  const enemyMetricsByRole = new Map<Role, MetricSnapshot>();
-  const usedEnemyRoles = new Set<Role>();
-  for (const enemy of enemyPlayers) {
-    const role = inferRole(enemy, usedEnemyRoles);
-    usedEnemyRoles.add(role);
-    enemyMetricsByRole.set(
-      role,
-      buildMetricSnapshot(enemy, enemyTotalDamage, enemyTotalTaken, durationMinutes, xpByParticipant),
-    );
-  }
-
-  const usedOurRoles = new Set<Role>();
-  const resolvedPlayers = ourPlayers.map((player) => {
-    const role = inferRole(player, usedOurRoles);
-    usedOurRoles.add(role);
-    const mine = buildMetricSnapshot(
-      player,
-      ourTotalDamage,
-      ourTotalTaken,
-      durationMinutes,
-      xpByParticipant,
-    );
-    const opponent = enemyMetricsByRole.get(role) ?? null;
-    const weights = roleWeights[role];
-
-    let weightedSum = 0;
-    let totalWeight = 0;
-    for (const [metric, weight] of Object.entries(weights)) {
-      if (weight <= 0) continue;
-      const key = metric as keyof MetricSnapshot;
-      if (!(key in METRIC_BASELINES)) continue;
-      const score = compareMetric(key, mine[key], opponent ? opponent[key] : null);
-      if (score === null) continue;
-      weightedSum += score * weight;
-      totalWeight += weight;
-    }
-
-    const rawScore = totalWeight > 0 ? weightedSum / totalWeight : 0;
-    return { player, role, rawScore };
+  // Imported snapshots may arrive in a different order than provider-normalized snapshots.
+  match = {
+    ...match,
+    players: [...match.players].sort((a, b) => a.participantId - b.participantId || compareId(a.playerId, b.playerId)),
+    timeline: match.timeline ? {
+      frames: [...match.timeline.frames].sort((a, b) => a.timestampMs - b.timestampMs),
+      events: [...match.timeline.events].sort(sortEvents),
+    } : null,
+  };
+  const ours = assessTeam(match, match.players.filter((p) => p.teamId === match.ourTeamId));
+  const theirs = assessTeam(match, match.players.filter((p) => p.teamId !== match.ourTeamId));
+  const roleConflict = ours.length !== 5 || theirs.length !== 5 ||
+    new Set(match.players.map((p) => p.playerId)).size !== 10 ||
+    new Set(match.players.map((p) => p.participantId)).size !== 10 ||
+    [...ours, ...theirs].some((p) => !p.role);
+  const rate = (own: Assessment[], rivals: Assessment[]) => own.map((item) => evaluatePlayer(
+    item, item.role ? rivals.find((p) => p.role === item.role) : undefined, options,
+  ));
+  const rated = rate(ours, theirs);
+  const won = match.ourTeamId === match.winningTeamId;
+  const values = roundTeam(normalized(rated.map(point), won));
+  const timeline = analyzeTimeline(
+    new Set(match.players.map((p) => p.participantId)).size === match.players.length
+      ? match : { ...match, timeline: null },
+    { ...options, highlightImmunity: options.highlightImmunity ?? options.billingConfig?.features.highlightImmunity },
+  );
+  const scores: PlayerScore[] = rated.map((p, i) => {
+    const { assessment, dimensions } = p;
+    const player = assessment.player;
+    const isolatedDeathAtMs = timeline.isolatedDeathByParticipantId.get(player.participantId) ?? null;
+    const positive = [...dimensions].filter((d) => d.contribution >= .008)
+      .sort((a, b) => b.contribution - a.contribution)[0];
+    const negative = [...dimensions].filter((d) => d.contribution <= -.008)
+      .sort((a, b) => a.contribution - b.contribution)[0];
+    const reasons = [
+      ...(isolatedDeathAtMs === null ? [] : [timeline.highlights.find((h) =>
+        h.timestampMs === isolatedDeathAtMs && h.description.includes(`${player.displayName} 孤身脱节`))?.description ??
+        `${formatMatchClock(isolatedDeathAtMs)} 孤身脱节阵亡`]),
+      ...(positive ? [`${positive.label}加分`] : []),
+      ...(negative ? [`${negative.label}扣分`] : []),
+    ];
+    return {
+      playerId: player.playerId, displayName: player.displayName, champion: championName(player.champion),
+      role: assessment.role ?? 'MIDDLE', roleKnown: assessment.role !== undefined,
+      archetype: assessment.archetype ? ARCHETYPE_LABELS[assessment.archetype] : undefined,
+      normalizedScore: values[i]!, absoluteScore: Math.round((50 + 50 * p.absolute[1]) * 10) / 10,
+      evidenceCoverage: p.coverage,
+      laneAdvantage: dimensions.reduce((sum, d) => sum + (d.laneAdvantage ?? 0) * d.weight, 0),
+      dimensions, reasons: reasons.length ? reasons : ['各维度接近分路基准'],
+      hasImmunity: timeline.immuneParticipantIds.has(player.participantId), isolatedDeathAtMs,
+    };
   });
 
-  const normalized = normalizeTeamScores(resolvedPlayers.map((item) => item.rawScore));
-
-  const scores: PlayerScore[] = resolvedPlayers.map((item, index) => ({
-    playerId: item.player.playerId,
-    displayName: item.player.displayName,
-    role: item.role,
-    normalizedScore: normalized[index] ?? 100,
-    hasImmunity: timelineResult.immuneParticipantIds.has(item.player.participantId),
-    isolatedDeathAtMs:
-      timelineResult.isolatedDeathByParticipantId.get(item.player.participantId) ?? null,
-  }));
+  const reasons: string[] = [];
+  if (!knownTeams) reasons.push('无法核实我方阵营或胜负');
+  if (roleConflict) reasons.push('分路冲突或双方不足 5 名唯一选手');
+  if (match.players.some((p) => p.participantIdKnown === false)) reasons.push('部分参赛者时间轴身份无法核实');
+  for (const p of rated.filter((item) => item.coverage + 1e-8 < MIN_COVERAGE)) {
+    reasons.push(`${p.assessment.player.displayName}数据覆盖 ${Math.floor(p.coverage * 100)}%，低于 65%`);
+  }
+  if (reasons.length === 0) {
+    reasons.push(...evidenceSensitivity(match, scores, rated, won, timeline.uncertainImmuneParticipantIds, options));
+  }
 
   return {
-    scores,
-    highlights: timelineResult.highlights,
+    scores, highlights: timeline.highlights, algorithmVersion: 'v2',
+    ...(knownTeams ? {} : { resultKnown: false }),
+    billingEligibility: { eligible: reasons.length === 0, roleConflict, reasons },
   };
 }

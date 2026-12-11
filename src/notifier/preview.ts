@@ -1,5 +1,5 @@
 /** 离线演示账单（纯构造，不读配置、不发请求、不含真实玩家信息）。 */
-import type { NightLedger, VerdictCard } from '../shared';
+import { ROLES, type NightLedger, type VerdictCard } from '../shared';
 
 const p = (playerId: string, displayName: string) => ({ playerId, displayName });
 
@@ -8,6 +8,14 @@ export function mockVerdictCard(): VerdictCard {
     matchId: 'preview-match-01',
     kind: 'carry',
     won: true,
+    algorithmVersion: 'v2',
+    scoreBoard: [
+      { ...p('p-top', '演示上单'), role: ROLES[0], champion: 'Ornn', normalizedScore: 78, reasons: ['有效承伤扣分'] },
+      { ...p('p-jungle', '演示打野'), role: ROLES[1], champion: 'Vi', normalizedScore: 128, reasons: ['目标伤害加分'] },
+      { ...p('p-mid', '演示中单'), role: ROLES[2], champion: 'Ahri', normalizedScore: 121, reasons: ['输出效率加分'] },
+      { ...p('p-ad', '演示 AD'), role: ROLES[3], champion: 'Jinx', normalizedScore: 111, reasons: ['推塔贡献加分'] },
+      { ...p('p-support', '演示辅助'), role: ROLES[4], champion: 'Leona', normalizedScore: 62, reasons: ['参团贡献扣分'] },
+    ].map((player) => ({ ...player, hasImmunity: player.role === 'JUNGLE', isolatedDeathAtMs: null })),
     title: '双核带飞局 · 最终判决书',
     summary: '收款组限抢，付款组按 2 元 / 5 元两档发包；未使用豁免牌。',
     highlights: [

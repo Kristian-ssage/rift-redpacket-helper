@@ -2,6 +2,7 @@ import type { MatchSnapshot } from '../shared';
 
 export const SUMMONERS_RIFT_MAP_ID = 11;
 export const CLASSIC_GAME_MODE = 'CLASSIC';
+export const SOLO_DUO_QUEUE_ID = 420;
 export const MIN_VALID_DURATION_MS = 5 * 60 * 1000;
 
 export type MatchFilterReason =
@@ -36,12 +37,19 @@ export function validateFiveStackMatch(match: MatchSnapshot): MatchEligibility {
     };
   }
 
-  if (match.durationMs < MIN_VALID_DURATION_MS) {
+  if (!Number.isFinite(match.durationMs) || match.durationMs < MIN_VALID_DURATION_MS) {
     return {
       eligible: false,
       reason: 'remake_too_short',
       requiresManualReview: false,
       message: `对局时长不足 5 分钟（${Math.floor(match.durationMs / 1000)}s），判定重开静默忽略。`,
+    };
+  }
+
+  if (match.queueId === SOLO_DUO_QUEUE_ID || match.premadeVerified === false) {
+    return {
+      eligible: false, reason: 'not_five_stack', requiresManualReview: false,
+      message: '该局未通过真实五排名单校验，仅可复盘。',
     };
   }
 
@@ -86,4 +94,9 @@ export function validateFiveStackMatch(match: MatchSnapshot): MatchEligibility {
     requiresManualReview: false,
     message: '校验通过：国服召唤师峡谷完整五排有效对局。',
   };
+}
+
+export function isDemonstrationSnapshot(match: MatchSnapshot): boolean {
+  return match.demonstration === true || /^mock-/i.test(match.matchId) ||
+    match.players.some((p) => /^mock-player-/i.test(p.playerId));
 }

@@ -1,5 +1,25 @@
 import { z } from 'zod';
 import { ROLES } from './match';
+import type { ScoringVersion } from './settlement';
+
+export const CALIBRATION_METRICS = [
+  'participation', 'earlyParticipation', 'kda', 'survival', 'damageShare', 'damageEfficiency',
+  'tower', 'goldRate', 'laneGold', 'laneXp', 'vision', 'wardsKilled', 'controlWards', 'cc',
+  'healing', 'shielding', 'allyProtection', 'durability', 'mitigated', 'takenShare', 'epic', 'objectiveDamage',
+] as const;
+export type CalibrationMetric = (typeof CALIBRATION_METRICS)[number];
+
+const RoleCalibrationSchema = z.partialRecord(z.enum(ROLES), z.object({
+  offset: z.number().min(-0.12).max(0.12).optional(),
+  scale: z.number().min(0.85).max(1.15).optional(),
+  baselines: z.partialRecord(z.enum(CALIBRATION_METRICS), z.number().min(0.85).max(1.15)).optional(),
+}).strict().refine(
+  ({ offset, scale, baselines }) =>
+    Boolean(offset) || (scale !== undefined && scale !== 1) ||
+    Object.values(baselines ?? {}).some((value) => value !== 1),
+  { message: '分路校准至少需要一项有效调整' },
+)).refine((value) => Object.keys(value).length > 0, { message: '分路校准不能为空' });
+
 
 const yuanSchema = z.number().int().min(0);
 const defaultAmounts = {
@@ -40,7 +60,11 @@ export const AppConfigSchema = z.object({
   copyToClipboard: z.boolean().default(true),
   kook: KookConfigSchema.optional(),
   roleWeights: RoleWeightsSchema.optional(),
+  scoringVersion: z.enum(['v1', 'v2']).default('v2'),
+  roleCalibration: RoleCalibrationSchema.optional(),
 }).strict();
 
 export type NightAmounts = z.infer<typeof NightAmountsSchema>;
-export type AppConfig = z.infer<typeof AppConfigSchema>;
+export type AppConfig = Omit<z.infer<typeof AppConfigSchema>, 'scoringVersion'> & {
+  scoringVersion?: ScoringVersion;
+};

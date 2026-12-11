@@ -66,8 +66,10 @@ export function summarizeNightLedger(input: SummarizeNightLedgerInput): NightLed
   let totalPaidYuan = 0;
 
   for (const card of cards) {
-    if (card.won) wins += 1;
-    else losses += 1;
+    if (card.resultKnown !== false) {
+      if (card.won) wins += 1;
+      else losses += 1;
+    }
     totalPaidYuan += card.totalPoolYuan;
     for (const payment of card.payments) {
       const member = ensureMember(payment.payer);
