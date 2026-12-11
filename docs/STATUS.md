@@ -16,6 +16,23 @@
 
 ## 交接日志（按时间倒序，最新写在最上面）
 
+### [2026-12-11 18:50] Kristian-ssage / Antigravity — 完成评分系统 V2 公平性、证据门禁、白盒展示与校准改造（分支 `feat/scoring-v2-fairness`）
+- **完成内容**：
+  - **融合版 V2 评分与静态英雄子职业模板（[`src/scoring/`](../src/scoring/)）**：保留 PRD 冻结的队内均分 100（总分 500）、`>115 / 85~115 / 70~84 / <70` 四档、四条防扯皮死规则与 3 连跪熔断；改用 72% 局内标准化绝对表现 + 28% 限幅对位修正 + 28% 静态公开英雄子职业专长（辅助拆分硬辅/软辅统一保护总量 `allyProtection`/输出辅，兼容 Data Dragon 数字 ID，严禁赛后挑最高分模板）；消除顺风辅助参团率倒挂与跨类型互扣，胜局启用及格保护、败局保证 `0/12` 真战犯可击穿 `<70`；保留 V1 仅作离线回放对照（正式实时与补录硬锁 V2）。
+  - **纯只读 LCU 字段补强与计费证据门禁（[`src/lcu/`](../src/lcu/)、[`src/scoring/timeline.ts`](../src/scoring/timeline.ts)）**：100% 遵守 ACE 纯只读红线，从现有详情补充提取 `damageSelfMitigated`、`damageDealtToObjectives`、排眼/真眼、补刀/野怪、等级、黑屏时长与同帧血量存活证据，补齐时间轴史诗参与与可交叉验证的 K/D/A 回填、按 PUUID 唯一核验 `participantId` 与无歧义分路消解；缺项保持中性不补权，经保守可达上下界与待核抢龙免死复算后，凡缺项或分路/身份冲突会改写收付款或公审的局自动锁为「证据不足 · 0 元复盘」。
+  - **白盒可解释性与桌面/投票硬伤修复（[`src/notifier/`](../src/notifier/)、[`src/billing/`](../src/billing/)、[`src/ui/`](../src/ui/)）**：KOOK 最终判决书、待投票卡、纯文本与桌面 `TicketCard` 四处同源展示五人评分与核心加扣分依据，裁判台支持点击选手展开维度明细与点选历史局双向切换；修复频道在线投票时房主/设置页可绕过接管、MVP 豁免局多余映射限制、跨局豁免选择残留、真实玩家全显示“上单”、超长昵称超限、`anonymizeMatchSnapshot` 漏脱敏 `premadePlayerIds` 及 `challenges` 嵌套字段、以及历史/演练复盘污染本晚账单与连败等问题。
+  - **双版校准 CLI 重写（[`scripts/calibrate/calibrate.ts`](../scripts/calibrate/calibrate.ts)）**：修复原等比乘权重数学空转 Bug，支持 `v1 vs v2` 逐局账单翻转对照、逐字段双边覆盖率、4 小时跨午夜会话连败分段、复用正式五排过滤、前 10 场拟合 + 留出校验、固定同位耦合提示与盲填体感一致率统计。
+- **变更文件**：`src/shared/`、`src/lcu/`（新增 `anonymize.ts`）、`src/scoring/`（新增 `archetypes.ts`、`engine-v1.ts`、`metrics.ts`、`roles.ts`）、`src/billing/`、`src/notifier/`、`src/ui/`、`scripts/calibrate/`、`config.example.json`、`fixtures/README.md`、`docs/STATUS.md`；**未改动 `src-tauri/` 与 `docs/TASKS.md` 中 `T07` 状态**。
+- **验证结果**：
+  - 单元与回归测试：**121 / 121 全部通过**（含 ACE 安全红线静态自检、硬辅/软辅/输出辅/保 KDA/缺项上下界/抢龙免死待核/频道投票守卫/复盘隔离/脱敏往返等全套回归）；
+  - `tsc --noEmit` 与 `vite build` 零报错通过；
+  - `calibrate` 演练对照与 `kook:preview`（1,092 字符）均通过；
+  - 真实浏览器（1440px 与 430px 窄屏）完成启动定额、JSON 导入复盘、V2 白盒展开/收起、演练仲裁隔离与 `prefers-reduced-motion` 实测，0 控制台报错。
+- **合入后 Windows 真机收尾步骤（T07）**：
+  1. 合入本 PR 后在 Windows 开黑机执行 `git pull origin main`；
+  2. 因 `.exe` 构建产物不入库，执行 `npm ci && npm run tauri -- build --no-bundle -- --locked` 重新打包新版 `rift-redpacket-helper.exe`（`src-tauri/` 未变动）；
+  3. 用新版 `.exe` 实测真实国服五排（或直接通过「读取客户端历史对局」导出脱敏 JSON 至 `fixtures/private/`），运行 `npm run calibrate` 完成 T07 真机字段覆盖、KOOK 实发回调与前 10 场盲填校准后再标 `T07` 为 `DONE`。
+
 ### [2026-12-10 11:05] Sal / Antigravity — 补齐「纯只读历史对局拉取 + 脱敏 JSON 导出」功能
 - **完成内容**：
   - 在 [`src/lcu/collector.ts`](../src/lcu/collector.ts) 新增纯只读 `listRecentMatches(limit)`（拉取最近最多 20 场历史对局摘要）与 `collectHistoricalMatch(gameId, { ourPuuid, assumeFiveStack })`（支持房主从历史列表手动选定五排局实算，同时仍严格保留召唤师峡谷经典模式、≥5 分钟、AFK 过滤，100% 复用既有 LCU GET 白名单）。

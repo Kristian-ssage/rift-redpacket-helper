@@ -5,12 +5,37 @@ export interface MatchPlayerRef {
   displayName: string;
 }
 
+export type ScoringVersion = 'v1' | 'v2';
+
+export interface ScoreDimension {
+  key: string;
+  label: string;
+  weight: number;
+  absolute: number | null;
+  laneAdvantage: number | null;
+  contribution: number;
+  ourValue: number | null;
+  ourValueIsLowerBound?: boolean;
+  enemyValue: number | null;
+  enemyValueIsLowerBound?: boolean;
+  unit: string;
+  evidence: 'paired' | 'absolute' | 'missing' | 'opponentMissing' | 'differentBasis';
+}
+
 export interface PlayerScore extends MatchPlayerRef {
   role: Role;
   /** Team-normalized performance before applying billing immunity. */
   normalizedScore: number;
   hasImmunity: boolean;
   isolatedDeathAtMs: number | null;
+  champion?: string;
+  archetype?: string;
+  absoluteScore?: number;
+  laneAdvantage?: number;
+  evidenceCoverage?: number;
+  dimensions?: ScoreDimension[];
+  reasons?: string[];
+  roleKnown?: boolean;
 }
 
 export interface MatchHighlight {
@@ -19,6 +44,9 @@ export interface MatchHighlight {
 }
 
 export interface ScoredMatch {
+  algorithmVersion?: ScoringVersion;
+  resultKnown?: boolean;
+  billingEligibility?: { eligible: boolean; roleConflict: boolean; reasons: string[] };
   scores: PlayerScore[];
   highlights: MatchHighlight[];
 }
@@ -40,6 +68,10 @@ export interface RedPacketInstruction {
 }
 
 export interface VerdictCard {
+  algorithmVersion?: ScoringVersion;
+  resultKnown?: boolean;
+  scoreBoard?: PlayerScore[];
+  evidenceNotice?: string;
   matchId: string;
   kind: VerdictKind;
   won: boolean;

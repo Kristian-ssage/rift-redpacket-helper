@@ -404,3 +404,37 @@ test('未配置 KOOK 时 disabled，仅走剪贴板保底', async () => {
   assert.equal(result.manualCopyText, nightLedgerToPlainText(mockNightLedger()));
   assert.equal(result.payload[0]!.color, NIGHT_LEDGER_COLOR);
 });
+
+test('最终 KOOK 和纯文本都保留 V2 五人依据、档位、免死与完整付款指令', () => {
+  const card = makeCard({ summary: '超长摘要'.repeat(4000) });
+  const payload = contentOf(buildVerdictCardMessage(card));
+  const plain = verdictToPlainText(card);
+  for (const content of [payload, plain]) {
+    assert.ok(content.length <= KOOK_CONTENT_MAX);
+    assert.match(content, /五人评分与依据/);
+    assert.match(content, /辅助 · 演示辅助（Leona） · 62.0 · 突破口 · 参团贡献扣分/);
+    assert.match(content, /打野 · 演示打野（Vi） · 128.0 · 大腿 \/ 免死/);
+    assert.match(content, /演示辅助.*¥5\.00/);
+    assert.match(content, /奖池合计 ¥7\.00/);
+  }
+});
+
+test('P2 1600 字的付款人和收款人显示名不会撑爆 KOOK 或纯文本，也不改变 ID 提及', () => {
+  const payer = { playerId: 'intact-puuid', displayName: '长'.repeat(1600) };
+  const recipients = Array.from({ length: 4 }, (_, i) =>
+    ({ playerId: `recipient-${i}`, displayName: `${i}${'收'.repeat(1599)}` }));
+  const card = makeCard({
+    payments: [{ payer, eligibleRecipients: recipients, packetCount: 4, amountYuan: 5 }],
+    totalPoolYuan: 5,
+    summary: '超长简评'.repeat(2000),
+  });
+  const message = buildVerdictCardMessage(card, { [payer.playerId]: '1234' });
+  const content = JSON.stringify(message);
+  const plain = verdictToPlainText(card);
+  assert.ok(content.length <= KOOK_CONTENT_MAX && plain.length <= KOOK_CONTENT_MAX);
+  assert.match(content, /\(met\)1234\(met\).*¥5.00/);
+  assert.match(plain, /付款人 长{31}…/);
+  assert.doesNotMatch(content + plain, /收{32}/);
+  assert.equal(payer.displayName.length, 1600);
+  assert.equal(card.payments[0]!.payer.playerId, 'intact-puuid');
+});

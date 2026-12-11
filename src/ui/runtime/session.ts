@@ -2,6 +2,7 @@
  * T06 · 桌面端真实模块接线层（纯 TypeScript，浏览器安全）。
  * 串起 T02 过滤、T03 评分与脱节判定、T04 账单状态机与总账单、T05/T05C KOOK 卡片与剪贴板保底。
  */
+import { playerDisplayName } from '../../shared';
 import type {
   AppConfig,
   ArbitrationDecision,
@@ -11,7 +12,7 @@ import type {
   ScoredMatch,
   VerdictCard,
 } from '../../shared';
-import { validateFiveStackMatch, type MatchEligibility } from '../../lcu';
+import { isDemonstrationSnapshot, validateFiveStackMatch, type MatchEligibility } from '../../lcu';
 import { scoreMatch } from '../../scoring';
 import {
   ARBITRATION_TIMEOUT_MS,
@@ -40,8 +41,9 @@ import {
 
 export interface ActiveRound {
   index: number;
+  endedAtMs?: number;
   label: string;
-  source: 'snapshot' | 'scenario';
+  source: 'snapshot' | 'scenario' | 'replay';
   lockedConfig: AppConfig;
   scored: ScoredMatch;
   draft: BillingDraft;
@@ -55,6 +57,41 @@ export interface ActiveRound {
 export interface LockedRoundRecord {
   index: number;
   card: VerdictCard;
+  scored: ScoredMatch;
+  endedAtMs?: number;
+}
+
+const HISTORY_GRACE_MS = 5 * 60_000;
+
+export interface SupplementSession {
+  startedAtMs: number | null;
+  latestLockedEndMs: number | null;
+  latestLockedEndKnown?: boolean;
+  matchIds: ReadonlySet<string>;
+  nowMs: number;
+}
+
+export function canSupplementLiveMatch(snapshot: MatchSnapshot, session: SupplementSession): boolean {
+  const endedAtMs = Date.parse(snapshot.endedAt);
+  const matchStartedAtMs = endedAtMs - snapshot.durationMs;
+  return snapshot.origin === 'lcu-history' && snapshot.premadeVerified === true &&
+    snapshot.endedAtKnown !== false && snapshot.ourTeamKnown === true && snapshot.winningTeamKnown === true &&
+    !snapshot.anonymized && !isDemonstrationSnapshot(snapshot) &&
+    !snapshot.players.some((p) => /^anon(?:ymized)?[-_]/i.test(p.playerId)) &&
+    session.startedAtMs !== null && snapshot.premadeVerifiedAt !== undefined &&
+    snapshot.premadeVerifiedAt >= session.startedAtMs - HISTORY_GRACE_MS &&
+    snapshot.premadeVerifiedAt <= session.nowMs && Number.isFinite(endedAtMs) &&
+    snapshot.premadeVerifiedAt <= matchStartedAtMs + 60_000 && snapshot.premadeVerifiedAt < endedAtMs &&
+    endedAtMs >= session.startedAtMs - HISTORY_GRACE_MS && endedAtMs <= session.nowMs &&
+    session.latestLockedEndKnown !== false && (session.latestLockedEndMs === null || endedAtMs >= session.latestLockedEndMs) &&
+    !session.matchIds.has(snapshot.matchId) && validateFiveStackMatch(snapshot).eligible;
+}
+
+export function asJsonReplay(snapshot: MatchSnapshot): MatchSnapshot {
+  return {
+    ...snapshot, origin: 'json-import', premadeVerifiedAt: undefined,
+    players: snapshot.players.map((p) => ({ ...p, displayName: playerDisplayName(p.displayName) })),
+  };
 }
 
 export type SnapshotIntakeResult =
@@ -69,27 +106,60 @@ export function processMatchSnapshot(params: {
   config: AppConfig;
   consecutiveLossesBefore: number;
   nowMs?: number;
+  mode?: 'live' | 'replay';
+  supplementSession?: SupplementSession;
 }): SnapshotIntakeResult {
   const { snapshot, config, consecutiveLossesBefore, nowMs = Date.now() } = params;
-  const eligibility = validateFiveStackMatch(snapshot);
-  if (!eligibility.eligible) {
-    return { ok: false, eligibility };
+  const replay = params.mode === 'replay';
+  if (!replay && (snapshot.origin === 'json-import' || snapshot.anonymized ||
+      (snapshot.origin === 'lcu-history' && (!params.supplementSession ||
+        !canSupplementLiveMatch(snapshot, params.supplementSession))))) {
+    return { ok: false, eligibility: {
+      eligible: false, reason: 'not_five_stack', requiresManualReview: false,
+      message: '该快照不符合本晚补录条件，仅可复盘。',
+    } };
   }
 
+  const eligibility = validateFiveStackMatch(snapshot);
+  const ourPlayers = snapshot.players.filter((p) => p.teamId === snapshot.ourTeamId);
+  const unverifiedReplay = replay && eligibility.reason === 'not_five_stack' &&
+    ourPlayers.length > 0 && ourPlayers.length <= 5 && ourPlayers.every((p) => p.afk !== true);
+  if (!eligibility.eligible && !unverifiedReplay) return { ok: false, eligibility };
+
   const scored = scoreMatch(snapshot, {
+    version: replay ? config.scoringVersion ?? 'v2' : 'v2',
+    billingConfig: config,
+    consecutiveLossesBefore: replay ? 0 : consecutiveLossesBefore,
+    roleCalibration: config.roleCalibration,
+    mvpExemption: config.features.mvpExemption,
     roleWeights: config.roleWeights,
     highlightImmunity: config.features.highlightImmunity,
   });
+
+  if (unverifiedReplay) {
+    scored.billingEligibility = {
+      eligible: false,
+      roleConflict: scored.billingEligibility?.roleConflict ?? ourPlayers.length !== 5,
+      reasons: ['未核实完整同队五排名单', ...(scored.billingEligibility?.reasons ?? [])],
+    };
+  }
 
   const draft = evaluateMatch({
     matchId: snapshot.matchId,
     won: snapshot.winningTeamId === snapshot.ourTeamId,
     scored,
     config,
-    consecutiveLossesBefore,
+    consecutiveLossesBefore: params.mode === 'replay' ? 0 : consecutiveLossesBefore,
     nowMs,
   });
 
+  if (params.mode === 'replay') {
+    const preview = resolveArbitration(draft, { kind: 'useDefault' }, { nowMs });
+    draft.lockedCard = { ...preview, title: `复盘预览 · ${preview.title}` };
+    draft.request = null;
+    draft.deadlineMs = null;
+    draft.nextConsecutiveLosses = consecutiveLossesBefore;
+  }
   return { ok: true, draft, scored, eligibility };
 }
 
@@ -175,19 +245,71 @@ export function createRuntimeVotingSession(params: {
   nowMs: number;
   fetch?: FetchLike;
 }): VotingSession | null {
-  if (!params.config.kook || !params.draft.request) return null;
+  if (!params.config.kook || !params.draft.request || params.draft.lockedCard ||
+      params.draft.deadlineMs === null) return null;
   return createVotingSession(
     {
       request: params.draft.request,
+      scored: params.draft.scored,
+      amounts: params.draft.config.amounts,
       userIdsByPlayerId: params.config.kook.userIdsByPlayerId,
       players: params.players,
       channelId: params.config.kook.channelId,
       nowMs: params.nowMs,
+      windowMs: params.draft.deadlineMs - params.nowMs,
       roundId: params.draft.matchId,
       botToken: params.config.kook.botToken,
     },
     { fetch: params.fetch ?? createRuntimeFetch() },
   );
+}
+
+export function recordableRound(round: ActiveRound | null): LockedRoundRecord | null {
+  return round?.card && round.source === 'snapshot'
+    ? { index: round.index, card: round.card, scored: round.scored, endedAtMs: round.endedAtMs } : null;
+}
+
+export function hostCanDecide(session: VotingSession | null): boolean {
+  return session === null || session.getState().phase === 'fallback';
+}
+
+export function isRoundArbitrating(round: ActiveRound | null): boolean {
+  return Boolean(round && !round.card && round.draft.request);
+}
+
+export function applyRoundSettings(
+  round: ActiveRound | null, config: AppConfig, apply: (config: AppConfig) => void,
+): boolean {
+  if (isRoundArbitrating(round)) return false;
+  apply(config);
+  return true;
+}
+
+export function currentExemptionSelection(
+  draft: BillingDraft | undefined, selection: { matchId: string; playerId: string } | null,
+): string {
+  const request = draft?.request;
+  return selection && draft?.matchId === selection.matchId && request?.kind === 'exemption' &&
+    request.candidates.some((candidate) => candidate.playerId === selection.playerId) ? selection.playerId : '';
+}
+
+export function votingForGateway(
+  binding: { session: VotingSession; epoch: number } | null, eventEpoch: number,
+): VotingSession | null {
+  return binding?.epoch === eventEpoch ? binding.session : null;
+}
+
+export function authorizeHostDecision(
+  session: VotingSession | null, draft: BillingDraft, decision: ArbitrationDecision, nowMs: number,
+): boolean {
+  const request = draft.request;
+  if (!request || draft.lockedCard || draft.deadlineMs === null || nowMs >= draft.deadlineMs ||
+      !hostCanDecide(session)) return false;
+  const legal = decision.kind === 'useDefault' ||
+    (request.kind === 'unanimousVote' && decision.kind === 'unanimousApproval') ||
+    (request.kind === 'exemption' && decision.kind === 'exemptPlayer' &&
+      request.candidates.some((p) => p.playerId === decision.playerId));
+  return legal && (session?.submitHostDecision(decision, nowMs).accepted ?? true);
 }
 
 export function finalizeActiveRound(
@@ -197,14 +319,15 @@ export function finalizeActiveRound(
   nowMs = Date.now(),
 ): ActiveRound {
   if (prev.card) return prev;
-  const card = resolveArbitration(prev.draft, decision, { nowMs, timedOut });
-  const note = timedOut
+  const expired = timedOut || (prev.draft.deadlineMs !== null && nowMs >= prev.draft.deadlineMs);
+  const card = resolveArbitration(prev.draft, decision, { nowMs, timedOut: expired });
+  const note = expired
     ? prev.draft.request?.kind === 'exemption'
       ? '5 分钟超时：未指定豁免人，按不豁免锁定。'
       : '5 分钟超时：未获 4/4 全票，按 0 元免单锁定。'
-    : decision.kind === 'exemptPlayer'
+    : card.exemptedPlayer
       ? 'MVP 豁免牌已使用，奖池直接扣减，其余付款人不补差价。'
-      : decision.kind === 'unanimousApproval'
+      : prev.draft.request?.kind === 'unanimousVote' && decision.kind === 'unanimousApproval'
         ? '4/4 全票通过，按通过方案锁定。'
         : '按默认规则锁定（每局最多 1 次表决）。';
   return { ...prev, card, deadlineMs: null, secondsLeft: 0, note };

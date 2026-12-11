@@ -525,3 +525,55 @@ test('B · 锁定快照稳定：重复 settle / retryUpdate 不换账单，错 r
   }
   assert.equal(createCalls(f).length, 1);
 });
+
+test('待投票卡说明 V2 触发线、当事人依据、通过后的流向及五人摘要', async () => {
+  const f = defaultFetch();
+  const scored = {
+    algorithmVersion: 'v2' as const,
+    scores: mockVerdictCard().scoreBoard!.map((player, i) => ({
+      ...player, ...PLAYERS[i], normalizedScore: i === 3 ? 69.9 : 107.5,
+      reasons: i === 3 ? ['有效 KDA 扣分'] : player.reasons,
+    })),
+    highlights: [],
+  };
+  const vote = session(options({
+    scored, amounts: { lightYuan: 2, heavyYuan: 5, atonementYuan: 7, consolationPerPlayerYuan: 1 },
+  }), f);
+  assert.equal((await vote.start()).status, 'published');
+  const body = (JSON.parse(f.calls[0]!.init.body) as { content: string }).content;
+  assert.match(body, /归一化分低于 70 · 有效 KDA 扣分/);
+  assert.match(body, /通过后 · AD 发 7 元 \/ 4 包，限其余四人抢/);
+  assert.match(body, /五人评分与依据/);
+  assert.match(body, /AD · AD（Jinx） · 69.9 · 突破口/);
+  assert.ok(body.length <= 8000);
+});
+
+test('P0-9 公审或功过相抵当事人没绑定时，四名合资格投票人仍正常发频道投票卡', async () => {
+  const { p3: _subject, ...fourVoters } = MAP;
+  for (const verdict of ['atonement', 'offset'] as const) {
+    const f = defaultFetch();
+    const vote = session(options({
+      request: { kind: 'unanimousVote', verdict, subject: PLAYERS[3]! },
+      userIdsByPlayerId: fourVoters,
+    }), f);
+    assert.equal((await vote.start()).status, 'published');
+    assert.equal(vote.getState().phase, 'channel');
+    assert.equal(createCalls(f).length, 1);
+    assert.deepEqual(vote.getState().eligiblePlayerIds, ['p0', 'p1', 'p2', 'p4']);
+  }
+});
+
+test('R2 P0-9 MVP 豁免局仅安全区无投票权队友未绑定时，仍正常发布频道投票卡不放行房主代点', async () => {
+  const { p2: _safeZoneTeammate, ...withoutSafeZone } = MAP;
+  const f = defaultFetch();
+  const vote = session(options({
+    request: exemptRequest,
+    userIdsByPlayerId: withoutSafeZone,
+    roundId: 'match-exempt-partial-map',
+  }), f);
+  const res = await vote.start();
+  assert.equal(res.status, 'published');
+  assert.equal(res.state.phase, 'channel');
+  assert.equal(createCalls(f).length, 1);
+  assert.deepEqual(res.state.eligiblePlayerIds, ['p1']);
+});

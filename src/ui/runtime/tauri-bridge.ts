@@ -148,20 +148,27 @@ export async function startNativeKookGateway(params: {
     'kook-button-click',
     (event) => params.onButtonClick(event.payload),
   );
-  const unlistenStatus = await transport.listen<NativeKookWsStatus>('kook-ws-status', (event) => {
-    params.onStatus?.(event.payload);
-  });
-
-  const status = await transport.invoke<NativeKookWsStatus>('kook_ws_start', {
-    botToken: params.botToken,
-  });
+  let unlistenStatus: (() => void) | undefined;
+  let status: NativeKookWsStatus;
+  try {
+    unlistenStatus = await transport.listen<NativeKookWsStatus>('kook-ws-status', (event) => {
+      params.onStatus?.(event.payload);
+    });
+    status = await transport.invoke<NativeKookWsStatus>('kook_ws_start', {
+      botToken: params.botToken,
+    });
+  } catch (error) {
+    unlistenClick();
+    unlistenStatus?.();
+    throw error;
+  }
   params.onStatus?.(status);
 
   return {
     status,
     async stop(): Promise<void> {
       unlistenClick();
-      unlistenStatus();
+      unlistenStatus?.();
       try {
         await transport.invoke('kook_ws_stop');
       } catch {

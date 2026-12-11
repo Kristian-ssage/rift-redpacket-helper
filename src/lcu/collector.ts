@@ -7,10 +7,11 @@
  * - 仅在进入 Lobby 时缓存 5 人 PUUID，在进入 EndOfGame 时低频触发详情 + 时间轴拉取（最多重试 3 次）。
  */
 import type { MatchPlayerRef, MatchSnapshot } from '../shared';
-import { validateFiveStackMatch, type MatchEligibility } from './filter';
+import { validateFiveStackMatch, SOLO_DUO_QUEUE_ID, type MatchEligibility } from './filter';
 import {
   needsSgpFallback,
   normalizeMatchSnapshot,
+  mergeMatchDetails,
   type RawLcuMatch,
   type RawTimeline,
 } from './normalize';
@@ -64,6 +65,8 @@ export interface CollectorOptions {
   /** 重试退避间隔（ms，PRD 默认 2000ms）。 */
   retryDelayMs?: number;
   wait?: (ms: number) => Promise<void>;
+  /** 可注入时钟，供测试与历史补录时间校验。 */
+  now?: () => number;
   /** 脱敏落盘钩子（供桌面端或探针脚本落盘至 fixtures/private/）。 */
   onSnapshotSaved?: (snapshot: MatchSnapshot) => Promise<void> | void;
 }
@@ -119,8 +122,6 @@ export interface RecentMatchListResult {
 
 export interface CollectHistoricalOptions {
   ourPuuid?: string;
-  /** 历史对局无法再读赛前大厅，房主手动确认该局为五排时置为 true。 */
-  assumeFiveStack?: boolean;
 }
 
 export interface ReadOnlyMatchCollector {
@@ -133,7 +134,7 @@ export interface ReadOnlyMatchCollector {
   collectMatchById(gameId: string, ourPuuid?: string): Promise<CollectResult>;
   /** 纯只读拉取当前召唤师最近 N 场历史对局摘要（默认 10，上限 20）。 */
   listRecentMatches(limit?: number): Promise<RecentMatchListResult>;
-  /** 拉取指定历史对局并按规则校验（支持房主手动确认该历史局为五排）。 */
+  /** 拉取指定历史对局并按规则校验（以已缓存大厅名单核验五排）。 */
   collectHistoricalMatch(gameId: string, options?: CollectHistoricalOptions): Promise<CollectResult>;
 }
 
@@ -144,10 +145,12 @@ export function createReadOnlyCollector(options: CollectorOptions): ReadOnlyMatc
     timelineMaxRetries = 3,
     retryDelayMs = 2_000,
     wait = defaultWait,
+    now = Date.now,
     onSnapshotSaved,
   } = options;
 
   let cachedPremade: MatchPlayerRef[] = [];
+  let premadeCapturedAt: number | undefined;
   let lastCollectedGameId: string | null = null;
 
   async function safeGet<T>(path: string): Promise<T> {
@@ -190,7 +193,10 @@ export function createReadOnlyCollector(options: CollectorOptions): ReadOnlyMatc
   async function collectMatchInternal(
     gameId: string,
     opts: CollectHistoricalOptions,
+    origin: 'live-lobby' | 'lcu-history',
   ): Promise<CollectResult> {
+    const cachedIds = cachedPremade.map((p) => p.playerId);
+    const capturedAt = premadeCapturedAt;
     let rawMatch: RawLcuMatch | null = null;
     let source: 'lcu' | 'sgp' = 'lcu';
 
@@ -206,7 +212,7 @@ export function createReadOnlyCollector(options: CollectorOptions): ReadOnlyMatc
       try {
         const sgpMatch = await sgp.getMatchDetail(gameId);
         if (sgpMatch) {
-          rawMatch = sgpMatch;
+          rawMatch = rawMatch ? mergeMatchDetails(rawMatch, sgpMatch) : sgpMatch;
           source = 'sgp';
         }
       } catch {
@@ -222,16 +228,30 @@ export function createReadOnlyCollector(options: CollectorOptions): ReadOnlyMatc
     const normalized = normalizeMatchSnapshot({
       rawMatch,
       rawTimeline,
-      premadePlayerIds: cachedPremade.length > 0 ? cachedPremade.map((p) => p.playerId) : null,
+      premadePlayerIds: origin === 'lcu-history' && opts.ourPuuid ? null : cachedIds,
       ourPuuid: opts.ourPuuid,
     });
-    const ourTeamIds = normalized.players
-      .filter((p) => p.teamId === normalized.ourTeamId)
-      .map((p) => p.playerId);
-    const snapshot =
-      opts.assumeFiveStack && ourTeamIds.length === 5
-        ? { ...normalized, premadePlayerIds: ourTeamIds }
-        : normalized;
+    // Use the client game ID for both live and history, including any SGP fallback for this game.
+    const withLobby: MatchSnapshot = { ...normalized, matchId: gameId, origin, premadePlayerIds: cachedIds };
+    const ourTeamIds = new Set(withLobby.players.filter((p) => p.teamId === withLobby.ourTeamId).map((p) => p.playerId));
+    const endedAtMs = Date.parse(normalized.endedAt);
+    const matchStartedAtMs = endedAtMs - normalized.durationMs;
+    const lobbyCapturedBeforeStart = origin === 'live-lobby' || (
+      normalized.endedAtKnown !== false &&
+      Number.isFinite(endedAtMs) &&
+      Number.isFinite(matchStartedAtMs) &&
+      capturedAt !== undefined &&
+      capturedAt <= matchStartedAtMs + 60_000 &&
+      capturedAt < endedAtMs
+    );
+    const verified = normalized.ourTeamKnown === true && capturedAt !== undefined && lobbyCapturedBeforeStart &&
+      withLobby.queueId !== SOLO_DUO_QUEUE_ID && withLobby.players.filter((p) => p.teamId === withLobby.ourTeamId).length === 5 &&
+      ourTeamIds.size === 5 && cachedIds.length === 5 && new Set(cachedIds).size === 5 &&
+      cachedIds.every((id) => ourTeamIds.has(id));
+    const snapshot: MatchSnapshot = {
+      ...withLobby, premadePlayerIds: verified ? cachedIds : null,
+      premadeVerified: verified, premadeVerifiedAt: verified ? capturedAt : undefined,
+    };
 
     const eligibility = validateFiveStackMatch(snapshot);
     if (!eligibility.eligible) {
@@ -266,9 +286,8 @@ export function createReadOnlyCollector(options: CollectorOptions): ReadOnlyMatc
           playerId: m.puuid!,
           displayName: m.gameName || m.summonerName || m.puuid!.slice(0, 8),
         }));
-      if (members.length > 0) {
-        cachedPremade = members;
-      }
+      cachedPremade = members;
+      premadeCapturedAt = now();
       return [...cachedPremade];
     },
 
@@ -277,14 +296,14 @@ export function createReadOnlyCollector(options: CollectorOptions): ReadOnlyMatc
     },
 
     async collectMatchById(gameId: string, ourPuuid?: string): Promise<CollectResult> {
-      return collectMatchInternal(gameId, { ourPuuid, assumeFiveStack: false });
+      return collectMatchInternal(gameId, { ourPuuid }, 'live-lobby');
     },
 
     async collectHistoricalMatch(
       gameId: string,
       opts: CollectHistoricalOptions = {},
     ): Promise<CollectResult> {
-      return collectMatchInternal(gameId, opts);
+      return collectMatchInternal(gameId, opts, 'lcu-history');
     },
 
     async listRecentMatches(limit = 10): Promise<RecentMatchListResult> {

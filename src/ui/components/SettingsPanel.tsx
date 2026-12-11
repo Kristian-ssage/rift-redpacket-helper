@@ -1,6 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { AppConfigSchema, ROLES, type AppConfig, type MatchPlayerRef } from '../../shared';
-import { ROLE_LABELS } from '../mock/adapter';
+import { AppConfigSchema, type AppConfig, type MatchPlayerRef } from '../../shared';
 
 const SWITCHES: { key: keyof AppConfig['features']; label: string; hint: string }[] = [
   { key: 'mvpExemption', label: 'MVP 豁免权', hint: '带飞局最高分持 1 张豁免牌' },
@@ -11,7 +10,8 @@ const SWITCHES: { key: keyof AppConfig['features']; label: string; hint: string 
 interface Props {
   config: AppConfig;
   players: MatchPlayerRef[];
-  onApply: (config: AppConfig) => void;
+  locked?: boolean;
+  onApply: (config: AppConfig) => boolean | void;
 }
 
 interface Draft {
@@ -21,6 +21,7 @@ interface Draft {
   mapping: Record<string, string>;
   features: AppConfig['features'];
   copyToClipboard: boolean;
+  scoringVersion: NonNullable<AppConfig['scoringVersion']>;
 }
 
 const toDraft = (config: AppConfig, players: MatchPlayerRef[]): Draft => ({
@@ -35,9 +36,10 @@ const toDraft = (config: AppConfig, players: MatchPlayerRef[]): Draft => ({
   ),
   features: { ...config.features },
   copyToClipboard: config.copyToClipboard,
+  scoringVersion: config.scoringVersion ?? 'v2',
 });
 
-export function SettingsPanel({ config, players, onApply }: Props) {
+export function SettingsPanel({ config, players, locked = false, onApply }: Props) {
   const [draft, setDraft] = useState<Draft>(() => toDraft(config, players));
   const [showToken, setShowToken] = useState(false);
   const [errors, setErrors] = useState<string[]>([]);
@@ -45,6 +47,7 @@ export function SettingsPanel({ config, players, onApply }: Props) {
 
   const apply = (event: FormEvent) => {
     event.preventDefault();
+    if (locked) return;
     let kook: AppConfig['kook'];
     if (draft.enableKook) {
       const mergedMapping: Record<string, string> = {
@@ -65,6 +68,7 @@ export function SettingsPanel({ config, players, onApply }: Props) {
     const candidate = {
       ...config,
       features: draft.features,
+      scoringVersion: draft.scoringVersion,
       copyToClipboard: draft.copyToClipboard,
       kook,
     };
@@ -74,13 +78,16 @@ export function SettingsPanel({ config, players, onApply }: Props) {
       setErrors(result.error.issues.map((issue) => `${issue.path.join('.') || 'config'}：${issue.message}`));
       return;
     }
+    if (onApply(result.data) === false) {
+      setNotice('仲裁进行中，配置已锁定');
+      return;
+    }
     setErrors([]);
     setNotice(
       draft.enableKook
         ? '已通过 AppConfigSchema 校验并生效（KOOK 推送已开启，历史小号映射已保留）。'
         : '已通过 AppConfigSchema 校验并生效（当前仅剪贴板保底，不向 KOOK 发起请求）。',
     );
-    onApply(result.data);
   };
 
   return (
@@ -99,6 +106,7 @@ export function SettingsPanel({ config, players, onApply }: Props) {
         <strong>安全提示：</strong>Bot Token 仅保存在当前运行内存（严禁提交到 Git 仓库）；<code>Channel ID</code> 必须是<strong>文字频道 ID</strong>（非服务器 Guild ID）。修改本局 5 人映射时会自动保留历史大号/小号记录。
       </div>
 
+      {locked && <p className="notice" role="status">仲裁进行中，配置已锁定</p>}
       <form className="settings" onSubmit={apply} noValidate>
         <div className="settings__grid">
           <fieldset className="fieldset">
@@ -152,12 +160,10 @@ export function SettingsPanel({ config, players, onApply }: Props) {
           <fieldset className="fieldset">
             <legend>游戏账号 ↔ KOOK 用户 ID（房主兜底修改）</legend>
             <div className="mapping">
-              {players.map((player, index) => (
+              {players.map((player) => (
                 <label className="field field--row" key={player.playerId}>
                   <span className="mapping__who">
-                    <em className="mono">{ROLES[index] ?? 'TOP'}</em>
                     {player.displayName}
-                    <small>{ROLE_LABELS[ROLES[index] ?? 'TOP']}</small>
                   </span>
                   <span className="mapping__arrow" aria-hidden="true">↔</span>
                   <input
@@ -171,7 +177,7 @@ export function SettingsPanel({ config, players, onApply }: Props) {
                       })
                     }
                     aria-label={`${player.displayName} 的 KOOK 用户 ID`}
-                    placeholder="纯数字 KOOK User ID"
+                    placeholder="纯数字 KOOK ID"
                   />
                 </label>
               ))}
@@ -180,7 +186,15 @@ export function SettingsPanel({ config, players, onApply }: Props) {
         </div>
 
         <fieldset className="fieldset">
-          <legend>功能开关</legend>
+          <legend>结算规则</legend>
+          <label className="field">
+            <span>离线复盘与校准预览版本（正式实时与补录固定使用 V2）</span>
+            <select className="desk__history-select" value={draft.scoringVersion}
+              onChange={(event) => setDraft({ ...draft, scoringVersion: event.target.value === 'v1' ? 'v1' : 'v2' })}>
+              <option value="v2">V2 · 公平评分与证据门禁</option>
+              <option value="v1">V1 · 仅用于回放</option>
+            </select>
+          </label>
           <div className="switches">
             {SWITCHES.map((item) => (
               <label className="switch" key={item.key}>
@@ -224,7 +238,7 @@ export function SettingsPanel({ config, players, onApply }: Props) {
         {notice && <p className="notice" role="status">{notice}</p>}
 
         <div className="settings__actions">
-          <button type="submit" className="btn btn--gold">保存并应用配置</button>
+          <button type="submit" className="btn btn--gold" disabled={locked}>保存并应用配置</button>
           <button
             type="button"
             className="btn btn--ghost"

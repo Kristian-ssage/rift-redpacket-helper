@@ -10,6 +10,22 @@ import type {
   VerdictKind,
 } from '../shared';
 
+export function compareMvp(a: PlayerScore, b: PlayerScore): number {
+  return b.normalizedScore - a.normalizedScore ||
+    (b.absoluteScore ?? 50) - (a.absoluteScore ?? 50) ||
+    (b.evidenceCoverage ?? 0) - (a.evidenceCoverage ?? 0) || compareId(a, b);
+}
+
+function compareId(a: PlayerScore, b: PlayerScore): number {
+  return a.playerId < b.playerId ? -1 : a.playerId > b.playerId ? 1 : 0;
+}
+
+export function compareCulprit(a: PlayerScore, b: PlayerScore): number {
+  return a.normalizedScore - b.normalizedScore ||
+    (a.absoluteScore ?? 50) - (b.absoluteScore ?? 50) ||
+    (b.evidenceCoverage ?? 0) - (a.evidenceCoverage ?? 0) || compareId(a, b);
+}
+
 export const ARBITRATION_TIMEOUT_MS = 300_000;
 
 export interface EvaluateMatchInput {
@@ -96,8 +112,14 @@ function buildFinalCard(
   let payments: RedPacketInstruction[] = [];
   let exemptedPlayer: MatchPlayerRef | null = null;
   let summary: string;
+  const evidenceBlocked = scored.billingEligibility?.eligible === false;
+  const evidenceNotice = evidenceBlocked
+    ? scored.billingEligibility!.reasons.join('；') || '关键数据不足以确认账单'
+    : undefined;
 
-  if (kind === 'fuse') {
+  if (evidenceBlocked) {
+    summary = '证据不足，本局 0 元免单，评分仅供复盘。';
+  } else if (kind === 'fuse') {
     summary = '连跪熔断生效，本局免单；复盘与名场面照常推送，赢下任意一局后自动恢复。';
   } else if (kind === 'peaceful') {
     summary = '胜局且缺收款或付款任一侧（或全员安全区/免死），按「缺一侧即归零」判定全员 0 元免单。';
@@ -176,7 +198,11 @@ function buildFinalCard(
     matchId,
     kind,
     won,
-    title: VERDICT_TITLES[kind],
+    title: evidenceBlocked ? '证据不足 · 0 元免单' : VERDICT_TITLES[kind],
+    algorithmVersion: scored.algorithmVersion,
+    resultKnown: scored.resultKnown,
+    scoreBoard: scored.scores,
+    evidenceNotice,
     summary,
     highlights: scored.highlights,
     exemptedPlayer,
@@ -193,7 +219,16 @@ function buildFinalCard(
 export function evaluateMatch(input: EvaluateMatchInput): BillingDraft {
   const { matchId, won, scored, config, consecutiveLossesBefore } = input;
   const nowMs = input.nowMs ?? Date.now();
-  const nextConsecutiveLosses = won ? 0 : consecutiveLossesBefore + 1;
+  const nextConsecutiveLosses = scored.resultKnown === false ? consecutiveLossesBefore : won ? 0 : consecutiveLossesBefore + 1;
+
+  if (scored.billingEligibility?.eligible === false) {
+    const draft: BillingDraft = {
+      matchId, won, kind: 'manual', scored, config, request: null, deadlineMs: null,
+      lockedCard: null, nextConsecutiveLosses, subject: null,
+    };
+    draft.lockedCard = buildFinalCard(draft, { kind: 'useDefault' }, false);
+    return draft;
+  }
 
   // 1. 3 连跪熔断优先于所有败局计费与表决
   if (!won && config.features.losingStreakFuse && nextConsecutiveLosses >= 3) {
@@ -236,11 +271,7 @@ export function evaluateMatch(input: EvaluateMatchInput): BillingDraft {
       return draft;
     }
 
-    // MVP：我方最高分玩家
-    let mvp = scored.scores[0]!;
-    for (const player of scored.scores.slice(1)) {
-      if (player.normalizedScore > mvp.normalizedScore) mvp = player;
-    }
+    const mvp = [...recipients].sort(compareMvp)[0]!;
     const request: ArbitrationRequest | null = config.features.mvpExemption
       ? { kind: 'exemption', mvp: toRef(mvp), candidates: payers.map(toRef) }
       : null;
@@ -266,7 +297,7 @@ export function evaluateMatch(input: EvaluateMatchInput): BillingDraft {
   // 3. 败局优先级铁律：全场 <70 分突破口 > 终局孤身脱节（每局最多 1 次表决）
   const lowScorers = scored.scores
     .filter((p) => p.normalizedScore < 70 && !isImmune(p, config.features))
-    .sort((a, b) => a.normalizedScore - b.normalizedScore);
+    .sort(compareCulprit);
 
   if (lowScorers.length > 0) {
     const culprit = toRef(lowScorers[0]!);
@@ -286,7 +317,7 @@ export function evaluateMatch(input: EvaluateMatchInput): BillingDraft {
 
   const isolatedPlayers = scored.scores
     .filter((p) => p.isolatedDeathAtMs !== null && !isImmune(p, config.features))
-    .sort((a, b) => (a.isolatedDeathAtMs ?? 0) - (b.isolatedDeathAtMs ?? 0));
+    .sort((a, b) => (a.isolatedDeathAtMs ?? 0) - (b.isolatedDeathAtMs ?? 0) || compareCulprit(a, b));
 
   if (isolatedPlayers.length > 0) {
     const culpritScore = isolatedPlayers[0]!;

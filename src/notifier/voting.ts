@@ -1,3 +1,4 @@
+import { playerDisplayName } from '../shared';
 /**
  * T05B · KOOK 频道按钮投票 + 房主桌面兜底（供 T06 注入 IO）。
  *
@@ -16,7 +17,7 @@
  *   检查 npm test 32/32、npm run build 通过；剩余步骤/阻塞：无。
  */
 import type {
-  ArbitrationDecision,
+  AppConfig, ArbitrationDecision, ScoredMatch,
   ArbitrationRequest,
   MatchPlayerRef,
   VerdictCard,
@@ -42,6 +43,8 @@ const NUMERIC_ID = /^\d+$/;
 export interface VotingSessionOptions {
   /** T04 给出的共享仲裁请求。 */
   request: ArbitrationRequest;
+  scored?: ScoredMatch;
+  amounts?: AppConfig['amounts'];
   /** 游戏 playerId → KOOK userId 映射。 */
   userIdsByPlayerId: KookUserMap;
   /** 当局五人。 */
@@ -198,7 +201,7 @@ export function createVotingSession(
   deps: VotingSessionDeps,
 ): VotingSession {
   const {
-    request, userIdsByPlayerId, players, channelId, nowMs, roundId, botToken,
+    request, scored, amounts, userIdsByPlayerId, players, channelId, nowMs, roundId, botToken,
     windowMs = VOTING_WINDOW_MS,
   } = options;
   const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -238,7 +241,17 @@ export function createVotingSession(
     title = request.verdict === 'atonement' ? '战犯公审 · 5 分钟投票' : '功过相抵 · 5 分钟投票';
     theme = 'warning';
     const others = players.filter((p) => p.playerId !== request.subject.playerId);
-    lines.push(`${request.subject.displayName} 是当事人，其他 4 人各投一票，投完不能改。`);
+    lines.push(`${playerDisplayName(request.subject.displayName)} 是当事人，其他 4 人各投一票，投完不能改。`);
+    const subjectScore = scored?.scores.find((p) => p.playerId === request.subject.playerId);
+    if (subjectScore) {
+      const trigger = subjectScore.normalizedScore < 70 ? '归一化分低于 70' : '终局孤身脱节';
+      const evidence = subjectScore.reasons?.find((r) => r.includes(
+        subjectScore.normalizedScore < 70 ? '扣分' : '脱节'));
+      lines.push(`触发规则 · ${trigger}${evidence ? ` · ${evidence}` : ''}`);
+    }
+    if (amounts) lines.push(request.verdict === 'atonement'
+      ? `通过后 · ${playerDisplayName(request.subject.displayName)} 发 ${amounts.atonementYuan} 元 / 4 包，限其余四人抢。`
+      : `通过后 · 其余四人各发 ${amounts.consolationPerPlayerYuan} 元给 ${playerDisplayName(request.subject.displayName)}。`);
     lines.push('4 人都同意才发包。有人点免单，或者 5 分钟内没凑齐 4 票，这把就不用发。');
     for (const player of others) {
       const kookUserId = mappedId(player.playerId);
@@ -255,12 +268,17 @@ export function createVotingSession(
     theme = 'info';
     const mvp = byId.get(request.mvp.playerId);
     const kookUserId = mvp ? mappedId(mvp.playerId) : null;
-    lines.push(`MVP ${request.mvp.displayName} 可以选 1 名队友免发，也可以跳过。5 分钟没选就照常结算。`);
+    lines.push(`MVP ${playerDisplayName(request.mvp.displayName)} 可以选 1 名队友免发，也可以跳过。5 分钟没选就照常结算。`);
+    if (scored) lines.push('触发规则 · 胜局同时存在 >115 分收款组和 <85 分付款组。');
+    if (amounts && scored) {
+      const recipients = scored.scores.filter((p) => p.normalizedScore > 115).map((p) => playerDisplayName(p.displayName));
+      lines.push(`付款 · 候选人按微躺 ${amounts.lightYuan} 元 / 突破口 ${amounts.heavyYuan} 元发包，限 ${recipients.join('、')} 抢。豁免后直接扣减对应金额。`);
+    }
     if (!mvp || !kookUserId) setupError = 'mapping_invalid';
     else voters.push({ playerId: mvp.playerId, kookUserId, displayName: mvp.displayName });
     for (const candidate of request.candidates) {
       if (!byId.has(candidate.playerId)) { setupError = 'mapping_invalid'; continue; }
-      buttons.push(addButton(`exempt:${candidate.playerId}`, `豁免 ${candidate.displayName}`, { kind: 'exempt', playerId: candidate.playerId }, 'primary'));
+      buttons.push(addButton(`exempt:${candidate.playerId}`, `豁免 ${playerDisplayName(candidate.displayName)}`, { kind: 'exempt', playerId: candidate.playerId }, 'primary'));
     }
     if (new Set(request.candidates.map((c) => c.playerId)).size !== request.candidates.length) {
       setupError = 'mapping_invalid';
@@ -274,7 +292,8 @@ export function createVotingSession(
   if (new Set(mappedPlayers).size !== mappedPlayers.length) setupError = 'mapping_invalid';
   if (!validSetup) setupError = 'invalid_setup';
 
-  const votingCard = buildVotingCardMessage({ title, lines, buttons, theme });
+  if (scored?.algorithmVersion) title += ` · ${scored.algorithmVersion.toUpperCase()}`;
+  const votingCard = setupError ? null : buildVotingCardMessage({ title, lines, buttons, theme, scoreBoard: scored?.scores });
 
   let phase: VotingPhase = 'idle';
   let publish: VotingPublishStatus = 'idle';

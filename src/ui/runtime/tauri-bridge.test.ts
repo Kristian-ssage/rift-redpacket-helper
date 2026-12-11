@@ -233,3 +233,26 @@ test('Tauri 原生 LCU 只读桥接：订阅 gameflow-phase 并在 Lobby 缓存�
 
   await watcher.stop();
 });
+
+test('P0-9 网关启动失败会解绑本代两条订阅，重启只保留新一代监听', async () => {
+  const listeners = new Map<string, (event: { payload: unknown }) => void>();
+  let fail = true;
+  const transport: TauriTransport = {
+    async invoke<T>(cmd: string): Promise<T> {
+      if (cmd === 'kook_ws_start' && fail) throw new Error('mock gateway startup failure');
+      return { connected: true } as T;
+    },
+    async listen<T>(event: string, handler: (event: { payload: T }) => void) {
+      listeners.set(event, handler as (event: { payload: unknown }) => void);
+      return () => { listeners.delete(event); };
+    },
+  };
+  const options = { botToken: 'test-token', transport, onButtonClick() {} };
+  await assert.rejects(startNativeKookGateway(options), /mock gateway startup failure/);
+  assert.equal(listeners.size, 0);
+  fail = false;
+  const connected = await startNativeKookGateway(options);
+  assert.equal(listeners.size, 2);
+  await connected.stop();
+  assert.equal(listeners.size, 0);
+});

@@ -10,5 +10,6 @@
     "highlightImmunity": true,
     "losingStreakFuse": true
   },
-  "copyToClipboard": true
+  "copyToClipboard": true,
+  "scoringVersion": "v2"
 }

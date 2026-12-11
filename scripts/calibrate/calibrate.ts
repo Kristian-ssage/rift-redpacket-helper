@@ -1,17 +1,32 @@
-/**
- * T07 · 国服五排字段核对与前 10 场五路权重校准工具。
- *
- * 用法：
- *   npx tsx scripts/calibrate/calibrate.ts [json文件或目录]
- * 默认读取 fixtures/private/*.json；若目录为空则使用 src/shared/mock-match.json 演练。
- */
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ROLES, type AppConfig, type MatchSnapshot, type Role } from '../../src/shared';
-import { DEFAULT_ROLE_WEIGHTS, resolveRoleWeights, scoreMatch } from '../../src/scoring';
+import {
+  AppConfigSchema, ROLES, type AppConfig, type MatchSnapshot, type PlayerStats,
+  type Role, type ScoredMatch, type ScoringVersion, type VerdictCard,
+} from '../../src/shared';
+import { evaluateMatch, resolveArbitration } from '../../src/billing';
+import { isDemonstrationSnapshot, validateFiveStackMatch } from '../../src/lcu';
+import { scoreMatch } from '../../src/scoring';
+import { resolveTeamRoles } from '../../src/scoring/roles';
+import { phaseEconomy } from '../../src/scoring/timeline';
 
 const MAX_SR_COORD = 15_500;
+const SESSION_GAP_MS = 4 * 60 * 60_000;
+const FIT_MATCH_LIMIT = 10;
+
+function matchEnd(match: MatchSnapshot): number | null {
+  const time = Date.parse(match.endedAt);
+  return match.endedAtKnown !== false && Number.isFinite(time) ? time : null;
+}
+const FIELD_AUDIT = [
+  'kills', 'deaths', 'assists', 'damageToChampions', 'damageTaken', 'turretDamage',
+  'goldEarned', 'visionScore', 'crowdControlSeconds', 'allyHealing', 'allyShielding',
+  'killParticipation', 'epicMonsterParticipation', 'epicMonsterOpportunities', 'epicMonsterOpportunityCount',
+  'damageSelfMitigated', 'damageDealtToObjectives', 'wardsPlaced', 'wardsKilled',
+  'controlWardsBought', 'minionsKilled', 'neutralMinionsKilled', 'champLevel',
+  'timeDeadSeconds', 'turretKills', 'challenges',
+] as const satisfies readonly (keyof PlayerStats)[];
 
 export interface MatchAuditReport {
   matchId: string;
@@ -22,27 +37,12 @@ export interface MatchAuditReport {
   timelineFrameCount: number;
   outOfBoundsCoords: number;
   warnings: string[];
-}
-
-export interface RoleCalibrationStat {
-  role: Role;
-  matches: number;
-  meanScore: number;
-  driftFrom100: number;
-  minScore: number;
-  maxScore: number;
-}
-
-export interface CalibrationReport {
-  matchCount: number;
-  audits: MatchAuditReport[];
-  roleStats: RoleCalibrationStat[];
-  /** 针对偏离均值 > 3 分的分路给出温和权重缩放建议（可直接写入 AppConfig.roleWeights）。 */
-  suggestedRoleWeights: NonNullable<AppConfig['roleWeights']>;
+  excludedReason?: string;
 }
 
 export function auditMatchFixture(match: MatchSnapshot): MatchAuditReport {
   const warnings: string[] = [];
+  if (matchEnd(match) === null) warnings.push('缺时间戳，连败熔断无法复现');
   const ourTeam = match.players.filter((p) => p.teamId === match.ourTeamId);
   const enemyTeam = match.players.filter((p) => p.teamId !== match.ourTeamId);
 
@@ -52,7 +52,7 @@ export function auditMatchFixture(match: MatchSnapshot): MatchAuditReport {
   if (!enemyRolesComplete) warnings.push('敌方 teamPosition 分路不完整（不足 5 路）');
 
   const withChallenges = match.players.filter(
-    (p) => p.stats.challenges !== null && Object.keys(p.stats.challenges).length > 0,
+    (p) => Object.keys(p.stats.challenges ?? {}).length > 0,
   ).length;
   const challengesCoverage = match.players.length > 0 ? withChallenges / match.players.length : 0;
   if (challengesCoverage < 1) {
@@ -95,121 +95,357 @@ export function auditMatchFixture(match: MatchSnapshot): MatchAuditReport {
   };
 }
 
-export function calibrateRoleWeights(
-  matches: MatchSnapshot[],
-  currentWeights?: AppConfig['roleWeights'],
-): CalibrationReport {
-  const audits = matches.map(auditMatchFixture);
-  const scoresByRole = new Map<Role, number[]>(ROLES.map((role) => [role, []]));
+export interface BlindFeedback {
+  matchId: string;
+  /** Uses the IDs in the matching exported snapshot. */
+  recipients?: string[];
+  payers?: string[];
+  subject?: string | null;
+}
 
-  for (const match of matches) {
-    const scored = scoreMatch(match, { roleWeights: currentWeights });
-    for (const item of scored.scores) {
-      scoresByRole.get(item.role)?.push(item.normalizedScore);
-    }
+export function sortMatches(matches: MatchSnapshot[]): MatchSnapshot[] {
+  const byTime = (a: MatchSnapshot, b: MatchSnapshot) => {
+    const aTime = matchEnd(a) ?? Infinity;
+    const bTime = matchEnd(b) ?? Infinity;
+    return (aTime === bTime ? 0 : aTime < bTime ? -1 : 1) || a.matchId.localeCompare(b.matchId);
+  };
+  const ordered = [...matches].sort(byTime);
+  const unique = new Map<string, MatchSnapshot>();
+  for (const match of ordered) {
+    if (!unique.has(match.matchId) || matchEnd(match) !== null) unique.set(match.matchId, match);
   }
+  return [...unique.values()].sort(byTime);
+}
 
-  const baseWeights = resolveRoleWeights(currentWeights ?? (DEFAULT_ROLE_WEIGHTS as AppConfig['roleWeights']));
-  const suggestedRoleWeights = {} as NonNullable<AppConfig['roleWeights']>;
-  const roleStats: RoleCalibrationStat[] = ROLES.map((role) => {
-    const list = scoresByRole.get(role) ?? [];
-    const meanScore =
-      list.length > 0 ? Math.round((list.reduce((s, v) => s + v, 0) / list.length) * 10) / 10 : 100;
-    const driftFrom100 = Math.round((meanScore - 100) * 10) / 10;
+function replay(matches: MatchSnapshot[], version: ScoringVersion, config: AppConfig) {
+  let streak = 0;
+  let lastEnd: number | null = null;
+  return matches.map((match) => {
+    const end = matchEnd(match);
+    if (end === null || lastEnd === null || end - lastEnd > SESSION_GAP_MS) streak = 0;
+    const scored = scoreMatch(match, {
+      version, roleWeights: config.roleWeights, roleCalibration: config.roleCalibration,
+      highlightImmunity: config.features.highlightImmunity, mvpExemption: config.features.mvpExemption,
+      billingConfig: config, consecutiveLossesBefore: streak,
+    });
+    const draft = evaluateMatch({
+      matchId: match.matchId, won: match.winningTeamId === match.ourTeamId,
+      scored, config, consecutiveLossesBefore: streak, nowMs: end ?? 0,
+    });
+    streak = end === null ? 0 : draft.nextConsecutiveLosses;
+    lastEnd = end;
+    const card = resolveArbitration(draft, { kind: 'useDefault' });
+    const approved = draft.request?.kind === 'unanimousVote'
+      ? resolveArbitration(draft, { kind: 'unanimousApproval' }) : null;
+    return { scored, draft, card, approved };
+  });
+}
 
-    // 当某分路样本 >= 3 且持续偏离 100 分超过 3 分时，温和回调该路核心指标权重（单次最多 ±15%）
-    const factor =
-      list.length >= 3 && Math.abs(driftFrom100) > 3
-        ? Math.max(0.85, Math.min(1.15, 1 - driftFrom100 / 100))
-        : 1;
-    const tuned: Record<string, number> = {};
-    for (const [metric, weight] of Object.entries(baseWeights[role])) {
-      tuned[metric] = Math.round(weight * factor * 1000) / 1000;
-    }
-    suggestedRoleWeights[role] = tuned;
-
+type Replay = ReturnType<typeof replay>[number];
+const mean = (values: number[]) => values.length ? values.reduce((sum, n) => sum + n, 0) / values.length : 0;
+const fraction = (n: number, total: number) => total > 0 ? n / total : 0;
+function roleStats(replays: Replay[]) {
+  return ROLES.map((role) => {
+    const scores = replays.flatMap(({ scored }) => scored.scores
+      .filter((p) => p.roleKnown !== false && p.role === role).map((p) => p.normalizedScore));
+    const average = mean(scores);
     return {
-      role,
-      matches: list.length,
-      meanScore,
-      driftFrom100,
-      minScore: list.length > 0 ? Math.min(...list) : 100,
-      maxScore: list.length > 0 ? Math.max(...list) : 100,
+      role, matches: scores.length, meanScore: average,
+      stdDev: Math.sqrt(mean(scores.map((score) => (score - average) ** 2))),
+      above115: fraction(scores.filter((score) => score > 115).length, scores.length),
+      below85: fraction(scores.filter((score) => score < 85).length, scores.length),
+      below70: fraction(scores.filter((score) => score < 70).length, scores.length),
     };
   });
+}
 
+function fieldCoverage(matches: MatchSnapshot[]) {
+  const fields = [...FIELD_AUDIT, 'phaseGold', 'phaseXp'] as const;
+  type Field = (typeof fields)[number];
+  const count = Object.fromEntries(fields.map((key) => [key, { ours: 0, enemy: 0, paired: 0 }])) as
+    Record<Field, { ours: number; enemy: number; paired: number }>;
+  for (const match of matches) {
+    const ours = match.players.filter((p) => p.teamId === match.ourTeamId);
+    const enemy = match.players.filter((p) => p.teamId !== match.ourTeamId);
+    const ourRoles = resolveTeamRoles(ours);
+    const theirRoles = resolveTeamRoles(enemy);
+    const phases = new Map(match.players.map((p) => [p, phaseEconomy(match, p.participantId)]));
+    const known = (player: MatchSnapshot['players'][number], key: Field) => {
+      const { stats } = player;
+      if (key === 'phaseGold') return phases.get(player)?.gold != null;
+      if (key === 'phaseXp') return phases.get(player)?.xp != null;
+      if (key === 'challenges') return Object.keys(stats.challenges ?? {}).length > 0;
+      if ((key === 'kills' || key === 'deaths' || key === 'assists') && stats.missingKda?.includes(key)) return false;
+      return typeof stats[key] === 'number' && Number.isFinite(stats[key]);
+    };
+    for (const key of fields) {
+      count[key].ours += ours.filter((p) => known(p, key)).length;
+      count[key].enemy += enemy.filter((p) => known(p, key)).length;
+      count[key].paired += ROLES.filter((role) =>
+        ours.some((p) => ourRoles.get(p) === role && known(p, key)) &&
+        enemy.some((p) => theirRoles.get(p) === role && known(p, key))).length;
+    }
+  }
+  return Object.entries(count).map(([field, counts]) => ({
+    field, ours: Math.min(1, fraction(counts.ours, matches.length * 5)),
+    enemy: Math.min(1, fraction(counts.enemy, matches.length * 5)), paired: fraction(counts.paired, matches.length * 5),
+  }));
+}
+
+function paymentKey(card: VerdictCard | null) {
+  return JSON.stringify(card?.payments
+    .map((p) => [p.payer.playerId, p.amountYuan, p.packetCount, p.eligibleRecipients.map((r) => r.playerId).sort()])
+    .sort((a, b) => String(a[0]).localeCompare(String(b[0]))) ?? []);
+}
+
+function arbitrationKey(run: Replay) {
+  const request = run.draft.request;
+  return request?.kind === 'exemption'
+    ? JSON.stringify([request.kind, request.mvp.playerId, request.candidates.map((r) => r.playerId).sort()])
+    : request ? JSON.stringify([request.kind, request.subject.playerId]) : '';
+}
+
+function flipReasons(before: Replay, after: Replay): string[] {
+  const reasons: string[] = [];
+  if (before.card.kind !== after.card.kind) reasons.push(`局势 ${before.card.kind} → ${after.card.kind}`);
+  if (paymentKey(before.card) !== paymentKey(after.card)) reasons.push('默认付款人、收款人、包数或金额变化');
+  if (paymentKey(before.approved) !== paymentKey(after.approved)) reasons.push('全票通过后付款方案变化');
+  if (arbitrationKey(before) !== arbitrationKey(after)) reasons.push('仲裁类型、MVP、候选或当事人变化');
+  if ((before.scored.billingEligibility?.eligible ?? true) !== (after.scored.billingEligibility?.eligible ?? true)) {
+    reasons.push(`证据门禁变化（${after.card.evidenceNotice ?? before.card.evidenceNotice ?? '恢复结算'}）`);
+  }
+  return reasons;
+}
+
+function feedbackAgreement(replays: Replay[], feedback: BlindFeedback[]) {
+  const byMatch = new Map(replays.map((run) => [run.card.matchId, run]));
+  let compared = 0;
+  let agreed = 0;
+  for (const entry of feedback) {
+    const run = byMatch.get(entry.matchId);
+    if (!run) continue;
+    const payments = (run.approved ?? run.card).payments;
+    const uniqueIds = (ids: string[]) => JSON.stringify([...new Set(ids)].sort());
+    for (const key of ['recipients', 'payers', 'subject'] as const) {
+      if (entry[key] === undefined) continue;
+      compared++;
+      if (key === 'subject') {
+        if (entry.subject === (run.draft.subject?.playerId ?? null)) agreed++;
+      } else {
+        const ids = payments.flatMap((payment) => key === 'payers' ? [payment.payer.playerId] :
+          payment.eligibleRecipients.map((p) => p.playerId));
+        if (uniqueIds(entry[key]) === uniqueIds(ids)) agreed++;
+      }
+    }
+  }
+  return { compared, agreed, rate: compared ? agreed / compared : null };
+}
+
+function fixedPositionObservations(matches: MatchSnapshot[], runs: Replay[]) {
+  const positions = new Map<string, Map<Role, number>>();
+  for (const [i, match] of matches.entries()) {
+    if (match.anonymized) continue;
+    for (const score of runs[i]!.scored.scores) {
+      // The numbered IDs of privacy exports cannot link a person reliably across games.
+      if (score.roleKnown === false || /^anon(?:ymized)?[-_]/i.test(score.playerId)) continue;
+      const counts = positions.get(score.playerId) ?? new Map<Role, number>();
+      counts.set(score.role, (counts.get(score.role) ?? 0) + 1);
+      positions.set(score.playerId, counts);
+    }
+  }
+  return [...positions.entries()].flatMap(([playerId, counts]) => {
+    const total = [...counts.values()].reduce((a, b) => a + b, 0);
+    const [role, count] = [...counts.entries()].sort((a, b) => b[1] - a[1])[0]!;
+    return total >= 3 && count / total >= .8 ? [{ playerId, role, appearances: total, fraction: count / total }] : [];
+  });
+}
+
+function changedScores(before: Replay, after: Replay): number {
+  return before.scored.scores.filter((p) =>
+    after.scored.scores.find((q) => p.playerId === q.playerId)?.normalizedScore !== p.normalizedScore).length;
+}
+
+export function calibrateMatches(samples: MatchSnapshot[], options: {
+  config?: AppConfig; feedback?: BlindFeedback[]; demonstration?: boolean;
+} = {}) {
+  const all = sortMatches(samples);
+  const audits = all.map((match) => {
+    const validated = validateFiveStackMatch(match);
+    const demo = options.demonstration || isDemonstrationSnapshot(match);
+    const excludedReason = demo ? '演练样本，仅供双版演示' :
+      !validated.eligible ? validated.message : undefined;
+    return { ...auditMatchFixture(match), excludedReason, demo };
+  });
+  const matches = all.filter((_, i) => !audits[i]!.excludedReason);
+  const config = options.config ?? AppConfigSchema.parse({});
+  const v1 = replay(matches, 'v1', config);
+  const before = replay(matches, 'v2', config);
+  const candidate = { ...config.roleCalibration } as NonNullable<AppConfig['roleCalibration']>;
+  const fit = matches.slice(0, FIT_MATCH_LIMIT);
+  for (const stat of roleStats(before.slice(0, FIT_MATCH_LIMIT))) {
+    const drift = stat.meanScore - 100;
+    if (stat.matches < 3 || Math.abs(drift) <= 3) continue;
+    const old = candidate[stat.role];
+    const offset = Math.round(Math.max(-.12, Math.min(.12, (old?.offset ?? 0) - drift / 200)) * 1000) / 1000;
+    const { offset: _offset, ...rest } = old ?? {};
+    if (offset) candidate[stat.role] = { ...rest, offset };
+    else if (Object.keys(rest).length) candidate[stat.role] = rest;
+    else delete candidate[stat.role];
+  }
+  const roleCalibration = Object.keys(candidate).length ? candidate : undefined;
+  const after = replay(matches, 'v2', AppConfigSchema.parse({ ...config, roleCalibration }));
+  const comparison = (matchId: string, v1: Replay, v2: Replay, tuned: Replay, sample: 'fit' | 'holdout' | 'demo') => ({
+    matchId, v1, v2, tuned, sample, flip: flipReasons(v1, v2), calibrationFlip: flipReasons(v2, tuned),
+  });
+  const realRows = matches.map((match, i) =>
+    comparison(match.matchId, v1[i]!, before[i]!, after[i]!, i < FIT_MATCH_LIMIT ? 'fit' : 'holdout'));
+  const byId = new Map(realRows.map((row) => [row.matchId, row]));
+  const rows = all.flatMap((match, i) => {
+    const real = byId.get(match.matchId);
+    if (real) return [real];
+    if (!audits[i]!.demo || !validateFiveStackMatch(match).eligible) return [];
+    const demoV2 = replay([match], 'v2', config)[0]!;
+    return [comparison(match.matchId, replay([match], 'v1', config)[0]!, demoV2, demoV2, 'demo')];
+  });
+  const holdoutRows = realRows.slice(FIT_MATCH_LIMIT);
   return {
-    matchCount: matches.length,
-    audits,
-    roleStats,
-    suggestedRoleWeights,
+    matchCount: matches.length, rows, audits, fields: fieldCoverage(matches),
+    demonstrationFields: fieldCoverage(all.filter((match, i) => audits[i]!.demo && validateFiveStackMatch(match).eligible)),
+    stats: { v1: roleStats(v1), v2: roleStats(before), tuned: roleStats(after) },
+    fitMatchIds: fit.map((match) => match.matchId),
+    holdout: {
+      matchIds: holdoutRows.map((row) => row.matchId),
+      before: roleStats(before.slice(FIT_MATCH_LIMIT)), after: roleStats(after.slice(FIT_MATCH_LIMIT)),
+      changedPlayers: holdoutRows.reduce((sum, row) => sum + changedScores(row.v2, row.tuned), 0),
+      changedBills: holdoutRows.filter((row) => row.calibrationFlip.length > 0).length,
+    },
+    positionCoupling: fixedPositionObservations(matches, before),
+    anonymizedSamples: matches.filter((match) => match.anonymized ||
+      match.players.some((p) => /^anon(?:ymized)?[-_]/i.test(p.playerId))).length,
+    roleCalibration,
+    changedPlayers: realRows.reduce((total, row) => total + changedScores(row.v2, row.tuned), 0),
+    agreement: { v1: feedbackAgreement(v1, options.feedback ?? []), v2: feedbackAgreement(before, options.feedback ?? []),
+      tuned: feedbackAgreement(after, options.feedback ?? []) },
   };
 }
 
-async function loadMatchesFromTarget(targetPath: string): Promise<MatchSnapshot[]> {
-  if (targetPath.endsWith('.json')) {
-    const raw = await readFile(targetPath, 'utf8');
-    return [JSON.parse(raw) as MatchSnapshot];
-  }
-  const files = (await readdir(targetPath)).filter((name) => name.endsWith('.json')).sort();
+async function readJson(target: string): Promise<unknown> {
+  return JSON.parse(await readFile(target, 'utf8'));
+}
+
+async function loadMatches(target: string): Promise<MatchSnapshot[]> {
+  const files = target.endsWith('.json') ? [target] : (await readdir(target)).filter((name) =>
+    name.endsWith('.json') && name !== 'blind-feedback.json').sort().map((name) => path.join(target, name));
   const matches: MatchSnapshot[] = [];
   for (const file of files) {
-    const raw = await readFile(path.join(targetPath, file), 'utf8');
-    matches.push(JSON.parse(raw) as MatchSnapshot);
+    const raw = await readJson(file);
+    for (const match of Array.isArray(raw) ? raw : [raw]) {
+      if (!match || typeof match.matchId !== 'string' || !Array.isArray(match.players)) throw new Error(`快照结构无效 ${file}`);
+      matches.push(match as MatchSnapshot);
+    }
   }
   return matches;
 }
 
-async function main(): Promise<void> {
-  const arg = process.argv[2];
-  let matches: MatchSnapshot[] = [];
-  let sourceLabel = '';
+const pct = (n: number) => `${(n * 100).toFixed(1)}%`;
+const fixed = (n: number) => n.toFixed(1);
 
-  if (arg) {
-    const resolved = path.resolve(process.cwd(), arg);
-    matches = await loadMatchesFromTarget(resolved);
-    sourceLabel = resolved;
-  } else {
-    const privateDir = path.resolve(process.cwd(), 'fixtures', 'private');
-    try {
-      matches = await loadMatchesFromTarget(privateDir);
-      sourceLabel = privateDir;
-    } catch {
-      matches = [];
+function describeRun(run: Replay): string[] {
+  const instructions = (card: VerdictCard) => card.payments.map((p) => `${p.payer.displayName} → ${p.eligibleRecipients
+    .map((r) => r.displayName).join('、')} · ¥${p.amountYuan} / ${p.packetCount} 包`).join('；') || '0 元';
+  return [
+    `${run.card.title} · 门禁 ${run.scored.billingEligibility ? (run.scored.billingEligibility.eligible ? '通过' : '拦截') : 'V1 无'}${run.card.evidenceNotice ? `（${run.card.evidenceNotice}）` : ''}`,
+    run.scored.scores.map((p) => `${p.roleKnown === false ? '?' : p.role} ${p.displayName} ${fixed(p.normalizedScore)}`).join(' | '),
+    `默认 ¥${run.card.totalPoolYuan} · ${instructions(run.card)}${run.approved ? ` | 全票通过 ¥${run.approved.totalPoolYuan} · ${instructions(run.approved)}` : ''}`,
+  ];
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  let target: string | undefined;
+  let feedbackFile: string | undefined;
+  let configFile: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--blind' || arg === '--config') {
+      const value = args[++i];
+      if (!value || value.startsWith('--')) throw new Error(`${arg} 缺少 JSON 路径`);
+      if (arg === '--blind') feedbackFile = value;
+      else configFile = value;
+    } else if (!target && !arg.startsWith('--')) target = arg;
+    else throw new Error(`未知参数 ${arg}`);
+  }
+  const privateDir = path.resolve('fixtures/private');
+  const mock = path.resolve('src/shared/mock-match.json');
+  let matches = target ? await loadMatches(target) : await loadMatches(privateDir).catch((error) => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  });
+  const demonstration = (target !== undefined && path.resolve(target) === mock) || (!target && !matches.length);
+  if (demonstration && !matches.length) matches = await loadMatches(mock);
+  const config = AppConfigSchema.parse(configFile ? await readJson(configFile) : {});
+  const feedback = feedbackFile ? await readJson(feedbackFile) :
+    demonstration ? [] : await readJson(path.join(target
+      ? target.endsWith('.json') ? path.dirname(target) : target : privateDir, 'blind-feedback.json')).catch((error) => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+        throw error;
+      });
+  if (!Array.isArray(feedback) || !feedback.every((entry) => entry && typeof entry.matchId === 'string' &&
+      ['recipients', 'payers'].every((key) => entry[key] === undefined ||
+        (Array.isArray(entry[key]) && entry[key].every((id: unknown) => typeof id === 'string'))) &&
+      (entry.subject == null || typeof entry.subject === 'string'))) throw new Error('盲填反馈 JSON 格式无效');
+  const report = calibrateMatches(matches, { config, feedback, demonstration });
+  console.log(`峡谷红包局 · V1 vs V2 · ${report.matchCount} 场合格实盘 · ${demonstration ? '默认演练样本' : `回放 ${target ?? privateDir}`}`);
+  for (const audit of report.audits.filter((a) => a.excludedReason)) {
+    console.log(`  排除 ${audit.matchId} · ${audit.excludedReason}${audit.warnings.length ? ` · ${audit.warnings.join('；')}` : ''}`);
+  }
+  for (const row of report.rows) {
+    console.log(`\n${row.matchId} · ${row.sample === 'fit' ? '拟合样本' : row.sample === 'holdout' ? '留出样本' : '演练'}`);
+    for (const [tag, run] of [['V1', row.v1], ['V2', row.v2]] as const) {
+      console.log(`  ${tag} ${describeRun(run).join('\n     ')}`);
     }
-    if (matches.length === 0) {
-      const mockPath = path.resolve(process.cwd(), 'src', 'shared', 'mock-match.json');
-      matches = await loadMatchesFromTarget(mockPath);
-      sourceLabel = `${mockPath}（默认演练样本）`;
+    console.log(`  账单翻转 ${row.flip.length ? row.flip.join('；') : '否'}`);
+    const audit = report.audits.find((a) => a.matchId === row.matchId)!;
+    console.log(`  时间轴 ${audit.timelineFrameCount} 帧 · ${audit.warnings.join('；') || '字段抽查通过'}`);
+    const changes = row.tuned.scored.scores.flatMap((p) => {
+      const original = row.v2.scored.scores.find((q) => p.playerId === q.playerId)?.normalizedScore;
+      return original === undefined || original === p.normalizedScore ? [] :
+        [`${p.role} ${fixed(original)} → ${fixed(p.normalizedScore)}`];
+    });
+    console.log(`  校准回放 ${changes.join(' | ') || '分数不变'} · ${row.calibrationFlip.join('；') || '账单不变'}`);
+  }
+  console.log(`\n字段覆盖（我方 / 敌方 / 同路双边） · ${report.matchCount ? '合格实盘' :
+    report.rows.length ? '仅演练审计' : '无可用样本'}`);
+  if (report.rows.length) {
+    for (const f of report.matchCount ? report.fields : report.demonstrationFields) {
+      console.log(`  ${f.field.padEnd(25)} ${pct(f.ours)} / ${pct(f.enemy)} / ${pct(f.paired)}`);
     }
   }
-
-  const report = calibrateRoleWeights(matches);
-  console.log(`=== 峡谷红包局 · 五路权重校准与字段核对（共 ${report.matchCount} 场）===`);
-  console.log(`数据源: ${sourceLabel}\n`);
-
-  for (const audit of report.audits) {
-    console.log(
-      `- [${audit.ok ? 'PASS' : 'WARN'}] ${audit.matchId} | 分路完整=${audit.ourRolesComplete && audit.enemyRolesComplete} | challenges=${(audit.challengesCoverage * 100).toFixed(0)}% | 时间轴帧=${audit.timelineFrameCount}`,
-    );
-    for (const warning of audit.warnings) {
-      console.log(`    ! ${warning}`);
+  console.log(`\n分路统计（样本 / 均分 / 标准差 / >115 / <85 / <70）${report.matchCount ? '' : ' · 无合格实盘'}`);
+  if (report.matchCount) {
+    for (const [version, stats] of Object.entries(report.stats)) {
+      for (const s of stats) console.log(`  ${version.padEnd(5)} ${s.role.padEnd(7)} ${s.matches} / ${fixed(s.meanScore)} / ${fixed(s.stdDev)} / ${pct(s.above115)} / ${pct(s.below85)} / ${pct(s.below70)}`);
     }
   }
-
-  console.log('\n五路均分统计：');
-  for (const stat of report.roleStats) {
-    const sign = stat.driftFrom100 >= 0 ? '+' : '';
-    console.log(
-      `  ${stat.role.padEnd(7)} | 场次=${stat.matches} | 均分=${stat.meanScore.toFixed(1)} (${sign}${stat.driftFrom100.toFixed(1)}) | 区间=[${stat.minScore.toFixed(1)}, ${stat.maxScore.toFixed(1)}]`,
-    );
+  console.log(`\n候选 roleCalibration ${JSON.stringify(report.roleCalibration ?? {})} · 同批重跑 ${report.changedPlayers} 人次改分`);
+  console.log(`参与拟合 ${report.fitMatchIds.length} 场 · 留出 ${report.holdout.matchIds.length} 场`);
+  if (report.holdout.matchIds.length) {
+    console.log(`留出重跑 ${report.holdout.changedPlayers} 人次改分，${report.holdout.changedBills} 局改账`);
+    for (const [i, before] of report.holdout.before.entries()) {
+      const after = report.holdout.after[i]!;
+      console.log(`  ${before.role} 均分 ${fixed(before.meanScore)} → ${fixed(after.meanScore)}，标准差 ${fixed(before.stdDev)} → ${fixed(after.stdDev)}`);
+    }
+  }
+  if (report.positionCoupling.length) {
+    console.log(`固定五人位置与个人水平耦合 · ${report.positionCoupling.length} 人至少 80% 同位，仅作观测参考，需结合盲填反馈或换位样本再应用。`);
+  }
+  if (report.anonymizedSamples) console.log(`${report.anonymizedSamples} 场使用局内匿名 ID，无法跨局核实同一人。`);
+  for (const [version, result] of Object.entries(report.agreement)) {
+    console.log(`盲填一致率 ${version} · ${result.rate === null ? '无可配对反馈' : `${result.agreed}/${result.compared}（${pct(result.rate)}）`}`);
   }
 }
 
-const isEntrypoint =
-  process.argv[1] !== undefined &&
-  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
-if (isEntrypoint) {
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch((error: unknown) => {
     console.error(error);
     process.exitCode = 1;
