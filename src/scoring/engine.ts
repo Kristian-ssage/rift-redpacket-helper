@@ -19,6 +19,9 @@ export interface ScoringOptions extends TimelineAnalysisOptions {
   mvpExemption?: boolean;
   billingConfig?: Pick<AppConfig, 'amounts' | 'features'>;
   consecutiveLossesBefore?: number;
+  allowStructuralPanelFallback?: boolean;
+  requireCompleteEvidence?: boolean;
+  roleOverrides?: Partial<Record<string, Role>>;
 }
 
 const ABS_WEIGHT = .72;
@@ -44,18 +47,30 @@ interface RatedPlayer {
   dimensions: ScoreDimension[];
 }
 
-function evaluatePlayer(item: Assessment, opponent: Assessment | undefined, options: ScoringOptions): RatedPlayer {
+function evaluatePlayer(
+  item: Assessment, opponent: Assessment | undefined, options: ScoringOptions, omissions: ReadonlySet<CalibrationMetric>,
+): RatedPlayer {
   const calibration = item.role ? options.roleCalibration?.[item.role] : undefined;
   const raw: Range = [0, 0, 0];
   const absolute: Range = [0, 0, 0];
   const dimensions: ScoreDimension[] = [];
   let coverage = 0;
+  let availableWeight = 1;
 
   function scoreGroup(weights: V2Weights, budget: number, specialty: boolean) {
     for (const [metric, fraction] of Object.entries(weights) as [CalibrationMetric, number][]) {
       const mine = item.metrics[metric];
       const rival = opponent?.metrics[metric];
       const weight = fraction * budget;
+      const label = specialty ? `${mine.label} · 专长` : mine.label;
+      if (omissions.has(metric)) {
+        availableWeight -= weight;
+        dimensions.push({
+          key: specialty ? `${metric}-specialty` : metric, label, weight, absolute: null, laneAdvantage: null,
+          contribution: 0, ourValue: null, enemyValue: null, unit: mine.unit, evidence: 'structural',
+        });
+        continue;
+      }
       const distinctSpecialty = specialty && item.archetype !== opponent?.archetype;
       const canPair = Boolean(rival && !mine.absoluteOnly && !distinctSpecialty);
       const differentBasis = canPair && rival?.basis !== mine.basis;
@@ -81,7 +96,6 @@ function evaluatePlayer(item: Assessment, opponent: Assessment | undefined, opti
       const absCredit = observed ? 1 : hasKnownLower ? clamp(1 - (absHigh - absLow) / 2, 0, 1) : 0;
       coverage += weight * (expectsPair && pair === null ? absCredit * ABS_WEIGHT : absCredit);
 
-      const label = specialty ? `${mine.label} · 专长` : mine.label;
       dimensions.push({
         key: specialty ? `${metric}-specialty` : metric, label, weight,
         absolute: abs, laneAdvantage: pair, contribution, ourValue: mine.raw, enemyValue: rival?.raw ?? null,
@@ -98,7 +112,7 @@ function evaluatePlayer(item: Assessment, opponent: Assessment | undefined, opti
   if (item.archetype) scoreGroup(SPECIALTY_WEIGHTS[item.archetype], SPECIALTY_WEIGHT, true);
   const adjust = (range: Range) => range.map((score) =>
     clamp(score * (calibration?.scale ?? 1) + (calibration?.offset ?? 0))) as Range;
-  return { assessment: item, raw: adjust(raw), absolute: adjust(absolute), coverage: clamp(coverage, 0, 1), dimensions };
+  return { assessment: item, raw: adjust(raw), absolute: adjust(absolute), coverage: clamp(coverage / Math.max(availableWeight, 1e-8), 0, 1), dimensions };
 }
 
 const encompass = ([low, high]: Bounds, point: number): Bounds =>
@@ -301,8 +315,8 @@ function sortEvents(a: TimelineEvent, b: TimelineEvent): number {
   return a.timestampMs - b.timestampMs || compareId(a.type, b.type) || id(a) - id(b);
 }
 
-function assessTeam(match: MatchSnapshot, players: MatchPlayer[]): Assessment[] {
-  const roles = resolveTeamRoles(players);
+function assessTeam(match: MatchSnapshot, players: MatchPlayer[], overrides?: ScoringOptions['roleOverrides']): Assessment[] {
+  const roles = resolveTeamRoles(players, overrides);
   const context = teamContext(match, players);
   return players.map((player) => {
     const role = roles.get(player);
@@ -316,12 +330,40 @@ function compareId(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+const CORE_PANEL_FIELDS = [
+  ['kills', '击杀'], ['deaths', '阵亡'], ['assists', '助攻'], ['damageToChampions', '对英雄伤害'],
+  ['damageTaken', '承伤'], ['goldEarned', '经济'], ['visionScore', '视野分'],
+] as const;
+
+const validPanelValue = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0;
+
+function panelIntegrityReasons(players: MatchPlayer[]): string[] {
+  const reasons: string[] = [];
+  for (const { displayName, stats } of players) {
+    const missing = CORE_PANEL_FIELDS.filter(([key]) =>
+      !validPanelValue(stats[key]) || ((key === 'kills' || key === 'deaths' || key === 'assists') &&
+        (!Number.isInteger(stats[key]) || stats.missingKda?.includes(key))));
+    if (missing.length) reasons.push(`${displayName}缺少核心结算数据（${missing.map(([, label]) => label).join('、')}）`);
+  }
+
+  const healing = players.filter(({ stats }) => validPanelValue(stats.allyHealing)).length;
+  const shielding = players.filter(({ stats }) => validPanelValue(stats.allyShielding)).length;
+  const protection = players.filter(({ stats }) => validPanelValue(stats.challenges?.effectiveHealAndShielding)).length;
+  const uneven = (count: number) => count > 0 && count < players.length;
+  if (uneven(healing) || uneven(shielding) ||
+      (uneven(protection) && (healing !== players.length || shielding !== players.length))) {
+    reasons.push('队友治疗/护盾数据单边缺失');
+  }
+  return reasons;
+}
+
 export function scoreMatch(match: MatchSnapshot, options: ScoringOptions = {}): ScoredMatch {
   const validTeam = (team: number) => team === 100 || team === 200;
   const knownTeams = match.ourTeamKnown !== false && match.winningTeamKnown !== false &&
     validTeam(match.ourTeamId) && validTeam(match.winningTeamId) &&
     match.players.every((p) => validTeam(p.teamId));
-  if (options.version === 'v1') {
+  if (options.version === 'v1' && !Object.keys(options.roleOverrides ?? {}).length) {
     const replay = scoreMatchV1(match, options);
     return knownTeams ? replay : { ...replay, resultKnown: false, billingEligibility: {
       eligible: false, roleConflict: false, reasons: ['无法核实我方阵营或胜负'],
@@ -337,14 +379,35 @@ export function scoreMatch(match: MatchSnapshot, options: ScoringOptions = {}): 
       events: [...match.timeline.events].sort(sortEvents),
     } : null,
   };
-  const ours = assessTeam(match, match.players.filter((p) => p.teamId === match.ourTeamId));
-  const theirs = assessTeam(match, match.players.filter((p) => p.teamId !== match.ourTeamId));
+  const ours = assessTeam(match, match.players.filter((p) => p.teamId === match.ourTeamId), options.roleOverrides);
+  const theirs = assessTeam(match, match.players.filter((p) => p.teamId !== match.ourTeamId), options.roleOverrides);
+  const omissions = new Set<CalibrationMetric>();
+  const structuralOmissions: string[] = [];
+  if (options.allowStructuralPanelFallback && ours.length === 5 && theirs.length === 5) {
+    if (match.timeline === null) {
+      for (const metric of ['laneGold', 'laneXp', 'earlyParticipation'] as const) omissions.add(metric);
+      const epicKeys = ['baronTakedowns', 'elderDragonTakedowns', 'dragonTakedowns', 'riftHeraldTakedowns', 'voidMonsterKill'];
+      const noEpic = match.players.every(({ stats }) => stats.epicMonsterParticipation == null &&
+        stats.epicMonsterOpportunities == null && stats.epicMonsterOpportunityCount == null &&
+        stats.epicMonsterParticipationComplete !== false && epicKeys.every((key) => stats.challenges?.[key] == null));
+      if (noEpic) omissions.add('epic');
+      const hasPenta = match.players.some((p) => (p.stats.pentakills ?? 0) > 0);
+      structuralOmissions.push(hasPenta
+        ? '本局按结算面板算分，未含时间轴（孤身脱节与抢龙免死未评）'
+        : '本局按结算面板算分，未含时间轴（孤身脱节与高光免死未评）');
+    }
+    if (match.players.every(({ stats }) => stats.allyHealing == null && stats.allyShielding == null &&
+        stats.challenges?.effectiveHealAndShielding == null)) {
+      for (const metric of ['allyProtection', 'healing', 'shielding'] as const) omissions.add(metric);
+      structuralOmissions.push('未含队友治疗/护盾数据');
+    }
+  }
   const roleConflict = ours.length !== 5 || theirs.length !== 5 ||
     new Set(match.players.map((p) => p.playerId)).size !== 10 ||
     new Set(match.players.map((p) => p.participantId)).size !== 10 ||
     [...ours, ...theirs].some((p) => !p.role);
   const rate = (own: Assessment[], rivals: Assessment[]) => own.map((item) => evaluatePlayer(
-    item, item.role ? rivals.find((p) => p.role === item.role) : undefined, options,
+    item, item.role ? rivals.find((p) => p.role === item.role) : undefined, options, omissions,
   ));
   const rated = rate(ours, theirs);
   const won = match.ourTeamId === match.winningTeamId;
@@ -382,8 +445,12 @@ export function scoreMatch(match: MatchSnapshot, options: ScoringOptions = {}): 
   });
 
   const reasons: string[] = [];
+  if ((options.requireCompleteEvidence || options.allowStructuralPanelFallback) && ours.length === 5 && theirs.length === 5) {
+    reasons.push(...panelIntegrityReasons(match.players));
+  }
   if (!knownTeams) reasons.push('无法核实我方阵营或胜负');
-  if (roleConflict) reasons.push('分路冲突或双方不足 5 名唯一选手');
+  if (match.timeline && !match.timeline.frames.length) reasons.push('时间轴存在，缺少可核对的对局帧');
+  if (roleConflict) reasons.push('分路待确认，双方各需 5 名分路明确的选手');
   if (match.players.some((p) => p.participantIdKnown === false)) reasons.push('部分参赛者时间轴身份无法核实');
   for (const p of rated.filter((item) => item.coverage + 1e-8 < MIN_COVERAGE)) {
     reasons.push(`${p.assessment.player.displayName}数据覆盖 ${Math.floor(p.coverage * 100)}%，低于 65%`);
@@ -394,6 +461,7 @@ export function scoreMatch(match: MatchSnapshot, options: ScoringOptions = {}): 
 
   return {
     scores, highlights: timeline.highlights, algorithmVersion: 'v2',
+    ...(structuralOmissions.length ? { structuralOmissions } : {}),
     ...(knownTeams ? {} : { resultKnown: false }),
     billingEligibility: { eligible: reasons.length === 0, roleConflict, reasons },
   };

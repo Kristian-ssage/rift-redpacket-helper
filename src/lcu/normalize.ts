@@ -21,9 +21,13 @@ export interface RawLcuParticipant {
   championId?: number;
   teamPosition?: string;
   individualPosition?: string;
+  selectedPosition?: string;
+  pentakills?: number;
+  pentaKills?: number;
   timeline?: { lane?: string; role?: string };
   stats?: Record<string, unknown>;
   /** SGP / Riot Match-v5 把数值平铺在 participant 根级。 */
+  win?: boolean;
   kills?: number;
   deaths?: number;
   assists?: number;
@@ -113,32 +117,67 @@ export interface RawTimelineEvent {
 export interface RawTimeline {
   frames?: RawTimelineFrame[];
   events?: RawTimelineEvent[];
-  info?: { frames?: (RawTimelineFrame & { events?: RawTimelineEvent[] })[] };
+  info?: { frames?: RawTimelineFrame[]; events?: RawTimelineEvent[] };
 }
 
 function numOrNull(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
-function normalizeRole(raw: RawLcuParticipant): Role | null {
+function normalizeRole(raw: RawLcuParticipant): Pick<MatchPlayer, 'role' | 'roleSource'> {
   const candidates = [
-    raw.teamPosition,
-    raw.individualPosition,
-    raw.timeline?.lane,
-  ];
-  for (const [index, item] of candidates.entries()) {
+    ['teamPosition', raw.teamPosition],
+    ['individualPosition', raw.individualPosition],
+    ['eog', raw.selectedPosition],
+    ['legacyLane', raw.timeline?.lane],
+  ] as const;
+  for (const [roleSource, item] of candidates) {
     if (typeof item !== 'string') continue;
     const upper = item.toUpperCase();
-    if (upper === 'TOP') return 'TOP';
-    if (upper === 'JUNGLE') return 'JUNGLE';
-    if (upper === 'MIDDLE' || upper === 'MID') return 'MIDDLE';
+    let role: Role | undefined;
+    if (upper === 'TOP' || upper === 'JUNGLE' || upper === 'MIDDLE' || upper === 'UTILITY') role = upper;
+    if (upper === 'MID') role = 'MIDDLE';
+    if (upper === 'SUPPORT') role = 'UTILITY';
     if (upper === 'BOTTOM' || upper === 'BOT') {
-      if (index === 2 && raw.timeline?.role?.toUpperCase().includes('SUPPORT')) return 'UTILITY';
-      return 'BOTTOM';
+      role = roleSource === 'legacyLane' && raw.timeline?.role?.toUpperCase().includes('SUPPORT') ? 'UTILITY' : 'BOTTOM';
     }
-    if (upper === 'UTILITY' || upper === 'SUPPORT') return 'UTILITY';
+    if (role) return { role, roleSource };
   }
-  return null;
+  return { role: null, roleSource: 'unknown' };
+}
+
+export interface RawEogBlock {
+  gameId?: number | string;
+  teams?: { teamId?: number; players?: RawLcuParticipant[] }[];
+}
+
+export function enrichFromEndOfGame(raw: RawLcuMatch, eog: RawEogBlock, gameId: string): RawLcuMatch {
+  const source = raw.info ?? raw;
+  if (String(eog.gameId) !== gameId || String(source.gameId ?? source.matchId) !== gameId) return raw;
+  const participants = (source.participants ?? []).map((p) => {
+    const identities = source.participantIdentities?.filter((row) => row.participantId === p.participantId) ?? [];
+    const identity = identities.length === 1 ? identities[0]?.player?.puuid : undefined;
+    if (p.puuid && identity && p.puuid !== identity) return p;
+    const puuid = p.puuid ?? identity;
+    if (!puuid) return p;
+    const matches = (eog.teams ?? []).flatMap((team) => (team.players ?? []).filter((row) => row.puuid === puuid)
+      .map((row) => ({ row, teamId: row.teamId ?? team.teamId })));
+    const extra = matches[0]?.row;
+    if (matches.length !== 1 || matches[0]?.teamId !== p.teamId || !extra) return p;
+    const originalRole = normalizeRole(p);
+    const selectedPosition = extra.selectedPosition ?? extra.stats?.selectedPosition;
+    const eogRole = typeof selectedPosition === 'string' ? normalizeRole({ selectedPosition }).role : null;
+    const pentakills = numOrNull(extra.pentakills ?? extra.pentaKills ?? extra.stats?.pentakills ?? extra.stats?.pentaKills);
+    const leaver = extra.leaver ?? extra.stats?.leaver;
+    return {
+      ...p,
+      selectedPosition: p.selectedPosition ?? (eogRole && (!originalRole.role || originalRole.role === eogRole)
+        ? selectedPosition as string : undefined),
+      pentakills: p.pentakills ?? p.pentaKills ?? (p.stats?.pentakills == null && p.stats?.pentaKills == null ? pentakills ?? undefined : undefined),
+      leaver: p.leaver ?? (p.stats?.leaver == null && typeof leaver === 'boolean' ? leaver : undefined),
+    };
+  });
+  return { ...source, participants };
 }
 
 function normalizeChallenges(raw: unknown): Record<string, number | boolean> | null {
@@ -184,6 +223,45 @@ function toTeamId(value: unknown): TeamId {
   return value === 200 ? 200 : 100;
 }
 
+export function rawTimelineFrames(raw: RawTimeline | null): RawTimelineFrame[] {
+  if (Array.isArray(raw?.info?.frames) && raw.info.frames.length) return raw.info.frames;
+  return Array.isArray(raw?.frames) ? raw.frames : [];
+}
+
+export function rawTimelineEvents(raw: RawTimeline | null): RawTimelineEvent[] {
+  return [
+    ...(Array.isArray(raw?.events) ? raw.events : []),
+    ...(Array.isArray(raw?.info?.events) ? raw.info.events : []),
+    ...rawTimelineFrames(raw).flatMap((frame) => Array.isArray(frame?.events) ? frame.events : []),
+  ].filter((event) => typeof event?.type === 'string' && (numOrNull(event.timestamp) ?? -1) >= 0);
+}
+
+function normalizeParticipantFrame(key: string, item: NonNullable<RawTimelineFrame['participantFrames']>[string]): TimelineParticipantFrame | null {
+  if (!item || typeof item !== 'object') return null;
+  const participantId = numOrNull(item.participantId) ?? Number(key);
+  if (!Number.isInteger(participantId) || participantId <= 0) return null;
+  const health = [item.championStats?.currentHealth, item.championStats?.health]
+    .find((value) => typeof value === 'number' && Number.isFinite(value) && value >= 0);
+  const position = normalizePos(item.position);
+  const totalGold = numOrNull(item.totalGold);
+  const experience = numOrNull(item.xp);
+  const alive = typeof item.alive === 'boolean' ? item.alive : health === undefined ? null : health > 0;
+  return position !== null || totalGold !== null || experience !== null || alive !== null
+    ? { participantId, position, totalGold, experience, alive } : null;
+}
+
+export function normalizeTimelineFrames(raw: RawTimeline): TimelineFrame[] {
+  return rawTimelineFrames(raw).flatMap((frame) => {
+    const timestampMs = numOrNull(frame?.timestamp);
+    if (timestampMs === null || timestampMs < 0 || !frame.participantFrames || typeof frame.participantFrames !== 'object') return [];
+    const participants = Object.entries(frame.participantFrames).flatMap(([key, item]) => {
+      const player = normalizeParticipantFrame(key, item);
+      return player === null ? [] : [player];
+    }).sort((a, b) => a.participantId - b.participantId);
+    return participants.length ? [{ timestampMs, participants }] : [];
+  });
+}
+
 /** 将 LCU 或 SGP 原始时间轴 JSON 转换为共享契约 TimelineData。 */
 export function normalizeTimeline(
   raw: RawTimeline,
@@ -191,42 +269,15 @@ export function normalizeTimeline(
   winningTeamId: TeamId,
   teamByParticipantId: Map<number, TeamId>,
 ): TimelineData {
-  const rawFrames = raw.info?.frames ?? raw.frames ?? [];
-  const frames: TimelineFrame[] = [];
-  const rawEvents: RawTimelineEvent[] = [...(raw.events ?? [])];
-
-  for (const frame of rawFrames) {
-    const ts = numOrNull(frame.timestamp);
-    if (ts === null || ts < 0) continue;
-    const participants: TimelineParticipantFrame[] = [];
-    if (frame.participantFrames && typeof frame.participantFrames === 'object') {
-      for (const [key, item] of Object.entries(frame.participantFrames)) {
-        const participantId = numOrNull(item.participantId) ?? Number(key);
-        if (!Number.isFinite(participantId)) continue;
-        const health = [item.championStats?.currentHealth, item.championStats?.health]
-          .find((value) => typeof value === 'number' && Number.isFinite(value) && value >= 0);
-        participants.push({
-          participantId,
-          position: normalizePos(item.position),
-          totalGold: numOrNull(item.totalGold),
-          experience: numOrNull(item.xp),
-          alive: typeof item.alive === 'boolean' ? item.alive : health === undefined ? null : health > 0,
-        });
-      }
-      participants.sort((a, b) => a.participantId - b.participantId);
-    }
-    frames.push({ timestampMs: ts, participants });
-    if ('events' in frame && Array.isArray(frame.events)) {
-      rawEvents.push(...frame.events);
-    }
-  }
+  const frames = normalizeTimelineFrames(raw);
+  const rawEvents = rawTimelineEvents(raw);
 
   const events: TimelineEvent[] = [];
   let hasGameEnd = false;
 
   const seen = new Set<string>();
   for (const event of rawEvents) {
-    const ts = numOrNull(event.timestamp);
+    const ts = numOrNull(event?.timestamp);
     if (ts === null || ts < 0 || ts > durationMs + 1000) continue;
     const key = JSON.stringify([event.type, ts, event.killerId, event.victimId,
       event.participantId, event.monsterType, event.monsterSubType, event.buildingType,
@@ -323,7 +374,7 @@ export function needsSgpFallback(raw: RawLcuMatch): boolean {
   if (participants.length < 10) return true;
   const missingRole = [100, 200].some((team) =>
     new Set(participants.filter((p) => p.teamId === team)
-      .map(normalizeRole).filter(Boolean)).size !== 5);
+      .map((p) => normalizeRole(p).role).filter(Boolean)).size !== 5);
   const missingChallenges = participants.every((p) => {
     const ch = p.challenges ?? (p.stats?.challenges as Record<string, unknown> | undefined);
     return !ch || Object.keys(ch).length === 0;
@@ -564,10 +615,11 @@ export function normalizeMatchSnapshot(params: {
       participantId,
       participantIdKnown,
       teamId,
-      role: normalizeRole(p),
+      ...normalizeRole(p),
       champion: p.championName || (p.championId ? `Champion#${p.championId}` : 'Unknown'),
       afk: afkFlag,
       stats: {
+        ...(stat('pentakills', 'pentaKills') !== null ? { pentakills: stat('pentakills', 'pentaKills')! } : {}),
         kills,
         deaths,
         assists,
@@ -606,10 +658,7 @@ export function normalizeMatchSnapshot(params: {
     (team) => (team.teamId === 100 || team.teamId === 200) &&
       (team.win === 'Win' || team.win === true),
   );
-  const rawTimelineEnd = [
-    ...(params.rawTimeline?.events ?? []),
-    ...(params.rawTimeline?.info?.frames ?? params.rawTimeline?.frames ?? []).flatMap(f => f.events ?? []),
-  ].reverse().find(event => event.type === 'GAME_END' &&
+  const rawTimelineEnd = rawTimelineEvents(params.rawTimeline).reverse().find(event => event.type === 'GAME_END' &&
     (event.winningTeam === 100 || event.winningTeam === 200));
   const winningTeamEntry = winningTeams.length === 1 ? winningTeams[0] :
     rawTimelineEnd ? { teamId: rawTimelineEnd.winningTeam } : undefined;

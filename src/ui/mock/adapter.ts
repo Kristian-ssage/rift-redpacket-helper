@@ -67,7 +67,7 @@ export const SCENARIOS: DemoScenario[] = [
   {
     id: 'peaceful',
     label: '模拟免单赛况',
-    caption: '全员 Diff · 赢，全员安全区',
+    caption: '太平局 · 赢，全员安全区',
     flow: '常规局 · 跳过仲裁',
     kind: 'peaceful',
     won: true,
@@ -260,7 +260,7 @@ function approvedPayments(scenario: DemoScenario, amounts: AppConfig['amounts'])
 }
 
 const VERDICT_TITLE: Record<VerdictKind, string> = {
-  peaceful: '全员 Diff · 免单局',
+  peaceful: '太平局 · 0 元免单',
   effort: '尽力局 · 免单',
   carry: '双核带飞局',
   offset: '功过相抵局',

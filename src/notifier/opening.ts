@@ -158,6 +158,11 @@ export interface OpeningClaimSession {
   overrideBinding(playerId: string, kookUserId: string | null): OpeningClaimActionResult;
   /** 把最新归属原地同步更新到已发布的 KOOK 开盘卡。 */
   syncCard(): Promise<OpeningSyncResult>;
+  updateSettings(
+    amounts: NightAmounts,
+    userIdsByPlayerId: KookUserMap,
+    extra?: { players?: MatchPlayerRef[]; botToken?: string },
+  ): void;
   getPersistentBindings(): KookUserMap;
   getState(): OpeningClaimState;
 }
@@ -190,7 +195,10 @@ export function createOpeningClaimSession(
   options: OpeningClaimOptions,
   deps: OpeningClaimDeps,
 ): OpeningClaimSession {
-  const { sessionId, channelId, botToken, amounts, players } = options;
+  const { sessionId, channelId } = options;
+  let botToken = options.botToken;
+  let players = [...options.players];
+  let amounts = options.amounts;
   const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
   const bindings: KookUserMap = {};
@@ -202,11 +210,18 @@ export function createOpeningClaimSession(
     }
   }
 
-  const playerIds = new Set(players.map((p) => p.playerId));
+  const playerIds = new Set<string>();
   const valueToPlayerId = new Map<string, string>();
-  for (const player of players) {
-    valueToPlayerId.set(openingButtonValue(sessionId, channelId, player.playerId), player.playerId);
-  }
+  const rebuildPlayers = (nextPlayers: MatchPlayerRef[]) => {
+    players = [...nextPlayers];
+    playerIds.clear();
+    valueToPlayerId.clear();
+    for (const player of players) {
+      playerIds.add(player.playerId);
+      valueToPlayerId.set(openingButtonValue(sessionId, channelId, player.playerId), player.playerId);
+    }
+  };
+  rebuildPlayers(players);
 
   let publish: OpeningPublishStatus = 'idle';
   let msgId: string | null = null;
@@ -314,6 +329,7 @@ export function createOpeningClaimSession(
         return { status: 'unknown', reason: lastError, state: snapshot() };
       }
       publish = res.status;
+      if (res.status === 'failed') started = false;
       lastError = res.reason ?? res.status;
       return { status: res.status, reason: lastError, state: snapshot() };
     },
@@ -387,6 +403,16 @@ export function createOpeningClaimSession(
       }
       lastError = res.reason ?? res.status;
       return { status: res.status, reason: lastError, state: snapshot() };
+    },
+
+    updateSettings(nextAmounts, userIdsByPlayerId, extra) {
+      amounts = nextAmounts;
+      if (extra?.botToken) botToken = extra.botToken;
+      if (extra?.players?.length === 5) rebuildPlayers(extra.players);
+      for (const previousId of Object.keys(bindings)) delete bindings[previousId];
+      for (const [playerId, userId] of Object.entries(userIdsByPlayerId)) {
+        if (playerId && NUMERIC_ID.test(userId)) bindings[playerId] = userId;
+      }
     },
 
     getPersistentBindings(): KookUserMap {

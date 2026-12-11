@@ -1,79 +1,81 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  AppConfigSchema,
-  type AppConfig,
-  type ArbitrationDecision,
-  type MatchPlayerRef,
-  type MatchSnapshot,
-  type NightAmounts,
-  type NightLedger,
-  type VerdictCard,
-} from '../shared';
-import { evaluateMatch } from '../billing';
-import {
-  createReadOnlyCollector,
-  type ReadOnlyMatchCollector,
-  type RecentMatchSummary,
-} from '../lcu';
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { evaluateMatch, resolveArbitration } from '../billing';
+import { createReadOnlyCollector, type GameflowPhase, type ReadOnlyMatchCollector, type RecentMatchSummary } from '../lcu';
 import type { OpeningClaimSession, VotingSession, VotingState } from '../notifier';
-import { StartupPanel } from './components/StartupPanel';
-import { SettingsPanel } from './components/SettingsPanel';
-import { VerdictDesk } from './components/VerdictDesk';
-import { LedgerPanel } from './components/LedgerPanel';
-import { TicketCard } from './components/TicketCard';
+import type { AppConfig, MatchPlayerRef, MatchSnapshot, NightAmounts, Role, ArbitrationDecision } from '../shared';
+import { AmountBar, NightSettings, loadPreferences, savePreferences, type KookPreferences } from './components/NightSettings';
+import { NightBill } from './components/NightBill';
+import { ArbitrationCard, formatArbitrationClock, ScoreBoard, SimulationControls, VerdictSummary } from './components/RoundView';
+import { DropArea, MatchDrawer, RoundActions } from './components/MatchControls';
+import { buildScoredMatch, effectiveScenario, findScenario } from './mock/adapter';
+import { mergeReplayFiles, readReplayFiles, type ReplayEntry } from './runtime/match-files';
 import {
-  buildScoredMatch,
-  effectiveScenario,
-  findScenario,
-  formatYuan,
-  OUR_PLAYERS,
-} from './mock/adapter';
-import {
-  ARBITRATION_TIMEOUT_MS,
-  createRuntimeClipboard,
-  createRuntimeNotifier,
-  createRuntimeOpeningSession,
-  createRuntimeVotingSession,
-  finalizeActiveRound,
-  authorizeHostDecision,
-  asJsonReplay,
-  applyRoundSettings,
-  canSupplementLiveMatch,
-  isRoundArbitrating,
-  votingForGateway,
-  hostCanDecide,
-  recordableRound,
-  processMatchSnapshot,
-  verdictToPlainText,
-  type ActiveRound,
-  type LockedRoundRecord,
+  ARBITRATION_TIMEOUT_MS, applyRoundSettings, authorizeHostDecision, buildSessionNightLedger, canSupplementLiveMatch,
+  createRuntimeClipboard, createRuntimeVotingSession, createSessionNotifiers, createSessionOpeningCards, finalizeActiveRound,
+  hostCanDecide, isRoundArbitrating, nightLedgerToPlainText, processMatchSnapshot, recordableRound, verdictToPlainText,
+  updateReceiptForIdentity, votingForGateway, type ActiveRound, type LockedRoundRecord,
 } from './runtime/session';
 import {
-  createTauriLcuClient,
-  discoverNativeLcu,
-  isTauriRuntime,
-  startNativeKookGateway,
-  startNativeLcuWatcher,
-  type NativeKookGatewayHandle,
-  type NativeLcuWatcherHandle,
+  createTauriLcuClient, discoverNativeLcu, isTauriRuntime, startNativeKookGateway, startNativeLcuWatcher,
+  type NativeKookGatewayHandle, type NativeLcuWatcherHandle,
 } from './runtime/tauri-bridge';
 
-type Tab = 'desk' | 'settings' | 'ledger';
-
-const NAV: { id: Tab; label: string }[] = [
-  { id: 'desk', label: '赛后裁判台' },
-  { id: 'settings', label: '设置' },
-  { id: 'ledger', label: '今晚总账单' },
-];
+const NAV = [
+  { id: 'desk', label: '当前对局' }, { id: 'ledger', label: '今晚账单' }, { id: 'settings', label: '规则与连接' },
+] as const;
+type Tab = (typeof NAV)[number]['id'];
+type Selection = { kind: 'current' } | { kind: 'locked'; index: number } | { kind: 'replay' | 'scenario'; id: string };
+const CURRENT: Selection = { kind: 'current' };
+const DEFAULT_DECISION: ArbitrationDecision = { kind: 'useDefault' };
+const IN_GAME = ['InProgress', 'GameStart', 'Reconnect'];
+const phaseIsPreMatch = (phase: string) => ['Lobby', 'Matchmaking', 'ReadyCheck', 'ChampSelect'].includes(phase);
+const shortTime = (value: number) => value > 0
+  ? new Date(value).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : '时间待核';
 
 export function App() {
   const nativeMode = isTauriRuntime();
-  const [sessionId] = useState(() => `night-${new Date().toISOString().slice(0, 10)}`);
-  const [config, setConfig] = useState<AppConfig>(() => AppConfigSchema.parse({}));
-  const [players, setPlayers] = useState<MatchPlayerRef[]>(() => OUR_PLAYERS);
-  const [phase, setPhase] = useState<'startup' | 'app'>('startup');
+  const [preferences] = useState(loadPreferences);
+  const [theme, setTheme] = useState(preferences.theme);
+  const [systemDark, setSystemDark] = useState(() => window.matchMedia('(prefers-color-scheme: dark)').matches);
+  const [config, setConfig] = useState<AppConfig>(preferences.config);
+  const [kookPrefs, setKookPrefs] = useState(preferences.kook);
+  const [token, setToken] = useState('');
   const [tab, setTab] = useState<Tab>('desk');
+  const [selection, setSelection] = useState<Selection>(CURRENT);
+  const [drawer, setDrawer] = useState(false);
+  const [roundFocus, setRoundFocus] = useState(0);
+  const main = useRef<HTMLElement>(null);
+  const lastFocusedRound = useRef(0);
+  const [editAmounts, setEditAmounts] = useState(false);
+  const [replays, setReplays] = useState<ReplayEntry[]>([]);
+  const replayRef = useRef<ReplayEntry[]>([]);
+  const modifiedReplays = useRef(new Set<string>());
+  const [overrides, setOverrides] = useState<Record<string, Partial<Record<string, Role>>>>({});
+  const [simulation, setSimulation] = useState<{ key: string; decision: ArbitrationDecision } | null>(null);
+  const [importStatus, setImportStatus] = useState<{ message: string; details: string[] } | null>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+
+  const [sessionId, setSessionId] = useState(() => 'night-' + Date.now());
+  const notifierFor = useMemo(() => createSessionNotifiers(sessionId), [sessionId]);
+  const notifier = useMemo(() => notifierFor(config), [notifierFor, config]);
+  const openingCardFor = useMemo(() => createSessionOpeningCards(sessionId), [sessionId]);
+  const [players, setPlayers] = useState<MatchPlayerRef[]>([]);
+  const [lobbyPlayers, setLobbyPlayers] = useState<MatchPlayerRef[]>([]);
   const [round, setRound] = useState<ActiveRound | null>(null);
+  const [rounds, setRounds] = useState<LockedRoundRecord[]>([]);
+  const [deliveryNotes, setDeliveryNotes] = useState<Record<number, string>>({});
+  const [consecutiveLosses, setConsecutiveLosses] = useState(0);
+  const [receipts, setReceipts] = useState<Record<string, number | null>>({});
+  const [openingStatus, setOpeningStatus] = useState('');
+  const [intakeError, setIntakeError] = useState('');
+  const [votingState, setVotingState] = useState<VotingState | null>(null);
+  const [watching, setWatching] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const [clientPhase, setClientPhase] = useState<GameflowPhase | null>(null);
+  const [clientStatus, setClientStatus] = useState('');
+  const [recentMatches, setRecentMatches] = useState<RecentMatchSummary[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+
   const roundCounter = useRef(1);
   const currentRoundRef = useRef<ActiveRound | null>(null);
   currentRoundRef.current = round;
@@ -81,43 +83,66 @@ export function App() {
   const sessionStartedAt = useRef<number | null>(null);
   const latestLockedEnd = useRef<number | null>(null);
   const latestLockedEndKnown = useRef(true);
-  const [deliveryNotes, setDeliveryNotes] = useState<Record<number, string>>({});
-  const [rounds, setRounds] = useState<LockedRoundRecord[]>([]);
-  const [consecutiveLosses, setConsecutiveLosses] = useState(0);
-  const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
-  const [receipts, setReceipts] = useState<Record<string, number | null>>({});
-  const [copyNote, setCopyNote] = useState('');
-  const [openingStatus, setOpeningStatus] = useState('');
-  const [intakeError, setIntakeError] = useState('');
-  const [kookWsConnected, setKookWsConnected] = useState(false);
-  const [votingState, setVotingState] = useState<VotingState | null>(null);
+  const nightEpoch = useRef(0);
   const gatewayStatus = useRef<{ token?: string; state: 'connecting' | 'connected' | 'unavailable' }>({ state: 'unavailable' });
   const gatewayEpoch = useRef(0);
   const gatewayWork = useRef(Promise.resolve());
   const voteBinding = useRef<{ session: VotingSession; epoch: number } | null>(null);
-  const [lcuStatusText, setLcuStatusText] = useState(nativeMode ? '国服监听未开启' : '浏览器模式');
-  const [lcuWatching, setLcuWatching] = useState(false);
-  const [recentMatches, setRecentMatches] = useState<RecentMatchSummary[]>([]);
-  const [historyPuuid, setHistoryPuuid] = useState<string | null>(null);
-  const [historyLoading, setHistoryLoading] = useState(false);
-  const [lastCollectedSnapshot, setLastCollectedSnapshot] = useState<MatchSnapshot | null>(null);
-
-  // 单实例 Notifier，同一配置内复用以保证按 channel + matchId/sessionId 幂等防重发。
-  const notifier = useMemo(() => createRuntimeNotifier(config), [config]);
-  const deliveredRoundRef = useRef<Set<number>>(new Set());
+  const deliveredRoundRef = useRef(new Set<number>());
   const openingSessionRef = useRef<OpeningClaimSession | null>(null);
   const votingSessionRef = useRef<VotingSession | null>(null);
   const votingRoundIndexRef = useRef<number | null>(null);
   const lcuWatcherRef = useRef<NativeLcuWatcherHandle | null>(null);
   const lcuCollectorRef = useRef<ReadOnlyMatchCollector | null>(null);
-  const importSnapshotRef = useRef<(snapshot: MatchSnapshot, fileName: string, mode?: 'live' | 'replay') => void>(() => {});
+  const watcherEpoch = useRef(0);
+  const phaseRef = useRef<GameflowPhase | null>(null);
+  const connection = useRef<Promise<ReadOnlyMatchCollector | null> | null>(null);
+  const historyPuuid = useRef<string | null>(null);
+  const intakeLive = useRef<(snapshot: MatchSnapshot, label: string) => void>(() => {});
+  const lobbyRefresh = useRef<number | undefined>(undefined);
 
   const syncVoting = (session: VotingSession) => {
-    if (session === votingSessionRef.current) setVotingState(session.getState());
+    if (votingSessionRef.current === session) setVotingState(session.getState());
   };
   const startVote = (session: VotingSession) => {
-    void session.start().then(() => syncVoting(session));
+    void session.start().finally(() => syncVoting(session));
+    syncVoting(session);
   };
+
+  useEffect(() => {
+    if (drawer || tab !== 'desk' || roundFocus === lastFocusedRound.current) return;
+    const frame = window.requestAnimationFrame(() => {
+      const title = main.current?.querySelector<HTMLElement>('h1[tabindex="-1"]');
+      if (title) {
+        title.focus({ preventScroll: true });
+        lastFocusedRound.current = roundFocus;
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [drawer, tab, roundFocus]);
+
+  useEffect(() => {
+    const media = window.matchMedia('(prefers-color-scheme: dark)');
+    const sync = () => setSystemDark(media.matches);
+    media.addEventListener('change', sync);
+    return () => media.removeEventListener('change', sync);
+  }, []);
+  useEffect(() => savePreferences(theme, config, kookPrefs), [theme, config, kookPrefs]);
+  useEffect(() => {
+    if (!nativeMode) return;
+    let current = true;
+    void discoverNativeLcu().then((probe) => {
+      if (current && watcherEpoch.current === 0) setClientStatus(probe.status === 'ready' ? '已找到英雄联盟客户端' :
+        probe.status === 'permission_denied' ? '请以管理员身份打开助手' : '打开英雄联盟客户端后即可连接');
+    }).catch(() => {});
+    return () => {
+      current = false;
+      watcherEpoch.current++;
+      void lcuWatcherRef.current?.stop();
+      void lcuCollectorRef.current?.handleGameflowPhase('InProgress');
+      window.clearTimeout(lobbyRefresh.current);
+    };
+  }, [nativeMode]);
 
   // Tauri 桌面端自动接入 KOOK 官方 WebSocket 网关，实时驱动 T05C 开盘认领与 T05B 5 分钟频道投票。
   useEffect(() => {
@@ -127,11 +152,11 @@ export function App() {
     let handle: NativeKookGatewayHandle | null = null;
     const isCurrent = () => !cancelled && gatewayEpoch.current === epoch;
     gatewayStatus.current = { token, state: nativeMode && token ? 'connecting' : 'unavailable' };
-    setKookWsConnected(false);
+
 
     const onConnection = (connected: boolean) => {
       if (!isCurrent()) return;
-      setKookWsConnected(connected);
+
       gatewayStatus.current = { token, state: connected ? 'connected' : 'unavailable' };
       const session = votingForGateway(voteBinding.current, epoch);
       if (session) {
@@ -162,7 +187,8 @@ export function App() {
                     ? { ...prev, kook: { ...prev.kook, userIdsByPlayerId: persisted } }
                     : prev,
                 );
-                setOpeningStatus(`收到 KOOK 小号自助认领，已自动记住绑定并同步更新原卡。`);
+                setKookPrefs((previous) => ({ ...previous, bindings: persisted }));
+                setOpeningStatus('开盘卡已更新，队友绑定已记住。');
                 void openSession.syncCard();
                 return;
               }
@@ -196,15 +222,6 @@ export function App() {
     };
   }, [nativeMode, config.kook?.botToken]);
 
-  // 卸载时清理 LCU 监听连接
-  useEffect(() => {
-    return () => {
-      const handle = lcuWatcherRef.current;
-      lcuWatcherRef.current = null;
-      if (handle) void handle.stop();
-    };
-  }, []);
-
   // 5 分钟倒计时：同步驱动 UI 倒计时与 T05B VotingSession.tick，超时按 T04 铁律自动锁定。
   useEffect(() => {
     if (!round || round.card || round.deadlineMs === null) return;
@@ -236,6 +253,8 @@ export function App() {
     if (!round || !record) return;
     const { card, index } = record;
     const { draft } = round;
+    const epoch = nightEpoch.current;
+    const lockedNotifier = notifierFor(round.lockedConfig);
     if (deliveredRoundRef.current.has(index)) return;
     deliveredRoundRef.current.add(index);
     latestLockedEndKnown.current = record.endedAtMs !== undefined;
@@ -243,14 +262,14 @@ export function App() {
       latestLockedEnd.current = Math.max(latestLockedEnd.current ?? -Infinity, record.endedAtMs);
     }
     setRounds((prev) => [...prev, record]);
-    setSelectedIndex(index);
+
     setConsecutiveLosses(draft.nextConsecutiveLosses);
 
     const activeVoting =
       votingRoundIndexRef.current === index ? votingSessionRef.current : null;
 
     const reportDelivery = (message: string) => {
-      if (!deliveredRoundRef.current.has(index)) return;
+      if (nightEpoch.current !== epoch) return;
       setDeliveryNotes((prev) => ({ ...prev, [index]: message }));
     };
 
@@ -259,7 +278,7 @@ export function App() {
         const settleRes = await activeVoting.settle(card);
         if (settleRes.status === 'updated' || settleRes.status === 'already_updated') {
           const clip = createRuntimeClipboard();
-          if (config.copyToClipboard && clip?.available) {
+          if (round.lockedConfig.copyToClipboard && clip?.available) {
             await clip.copy(verdictToPlainText(card));
           }
           reportDelivery('已在 KOOK 原投票卡更新最终判决。');
@@ -271,79 +290,46 @@ export function App() {
         }
         // 仅明确未发布（send_final_via_notifier）时才降级调用 T05 发送最终卡
         if (settleRes.status !== 'send_final_via_notifier') {
-          reportDelivery(`KOOK 投票卡更新未完成（${settleRes.status}），可复制本地判决。`);
+          reportDelivery('KOOK 投票卡更新未确认，可复制战报发群。');
           return;
         }
       }
 
-      const res = await notifier.notifyVerdict(card);
+      const res = await lockedNotifier.notifyVerdict(card, {
+        copyToClipboard: round.lockedConfig.copyToClipboard, userIdsByPlayerId: round.lockedConfig.kook?.userIdsByPlayerId,
+      });
       const text =
         res.send.status === 'delivered'
-          ? `已直推 KOOK 频道（msg_id=${res.send.msgId ?? 'ok'}）${res.clipboard.status === 'copied' ? '，并同步复制纯文本' : ''}。`
+          ? '已发送到 KOOK。'
           : res.send.status === 'disabled'
             ? res.clipboard.status === 'copied'
-              ? '未配置 KOOK，已自动复制最终卡纯文本到剪贴板。'
-              : '未配置 KOOK，可在右侧直接复制最终卡纯文本。'
-            : `KOOK 推送状态：${res.send.status}（${res.send.reason ?? '已触发剪贴板保底'}）。`;
+              ? '已自动复制锁单战报。'
+              : ''
+            : 'KOOK 发送未确认，可复制战报发群。';
       reportDelivery(text);
     };
 
     void deliver().catch(() => reportDelivery('交付失败，可手动复制最终判决。'));
-  }, [round?.card, round?.index, notifier, config.copyToClipboard]);
-
-  const confirmStartup = async (
-    amounts: NightAmounts,
-    userIdsByPlayerId: Record<string, string>,
-    sendOpeningCard: boolean,
-  ) => {
-    sessionStartedAt.current ??= Date.now();
-    const nextConfig: AppConfig = {
-      ...config,
-      amounts,
-      kook: config.kook ? { ...config.kook, userIdsByPlayerId } : undefined,
-    };
-    setConfig(nextConfig);
-
-    if (sendOpeningCard && nextConfig.kook) {
-      const opening = createRuntimeOpeningSession({
-        sessionId,
-        config: nextConfig,
-        players,
-      });
-      if (opening) {
-        openingSessionRef.current = opening;
-        const res = await opening.start();
-        setOpeningStatus(
-          res.status === 'delivered'
-            ? `KOOK 开盘认领卡已发送（msg_id=${res.state.msgId ?? 'ok'}），队友点击按钮将自动认领并原地更新。`
-            : `KOOK 开盘卡发送未完成（${res.status}: ${res.reason ?? '请检查频道与 Token'}），已进入裁判台。`,
-        );
-      }
-    } else {
-      setOpeningStatus('');
-    }
-    setPhase('app');
-    setTab('desk');
-  };
+  }, [round?.card, round?.index]);
 
   const launchRoundFromDraft = (params: {
     label: string;
     endedAtMs?: number;
-    source: ActiveRound['source'];
+    snapshot: MatchSnapshot;
     participants: MatchPlayerRef[];
     lockedConfig: AppConfig;
     scored: ActiveRound['scored'];
     draft: ActiveRound['draft'];
   }) => {
-    const live = params.source === 'snapshot';
-    const index = live ? roundCounter.current++ : 0;
-    if (live) launchedIds.current.add(params.draft.matchId);
+    const index = roundCounter.current++;
+    launchedIds.current.add(params.draft.matchId);
     const needsArbitration = params.draft.lockedCard === null && params.draft.request !== null;
     const base: ActiveRound = {
       index,
       label: params.label,
       endedAtMs: params.endedAtMs,
-      source: params.source,
+      source: 'snapshot',
+      snapshot: params.snapshot,
       lockedConfig: params.lockedConfig,
       scored: params.scored,
       draft: params.draft,
@@ -354,15 +340,14 @@ export function App() {
         params.draft.lockedCard && params.draft.kind === 'carry' && !params.lockedConfig.features.mvpExemption
           ? 'MVP 豁免权已关闭，跳过仲裁，直接按固定档位锁定。'
           : '',
-      deliveryNote: live ? '' :
-        `${params.source === 'replay' ? '历史 / 离线复盘' : '演练'} · 不发 KOOK，不计入本晚与连败`,
+      deliveryNote: '',
     };
 
     votingSessionRef.current = null;
     voteBinding.current = null;
     votingRoundIndexRef.current = null;
     setVotingState(null);
-    if (live && needsArbitration && params.lockedConfig.kook) {
+    if (needsArbitration && params.lockedConfig.kook) {
       const voteSession = createRuntimeVotingSession({
         draft: params.draft,
         config: params.lockedConfig,
@@ -382,41 +367,8 @@ export function App() {
     }
 
     currentRoundRef.current = base;
-    setCopyNote('');
     setRound(base);
-    if (!live) setSelectedIndex(0);
-    else if (!base.card) setSelectedIndex(null);
-  };
-
-  const startScenario = (id: string) => {
-    if (round && !round.card) {
-      if (round.deadlineMs !== null && Date.now() >= round.deadlineMs) {
-        setRound(finalizeActiveRound(round, { kind: 'useDefault' }, true, Date.now()));
-      }
-      return;
-    }
-    setIntakeError('');
-    const lockedConfig = config;
-    const rawScenario = findScenario(id);
-    const scenario = effectiveScenario(rawScenario, lockedConfig.features);
-    const scored = buildScoredMatch(scenario, lockedConfig.features);
-    const lossesBefore = scenario.id === 'fuse' ? 2 : 0;
-    const draft = evaluateMatch({
-      matchId: `${sessionId}-scenario-${scenario.id}`,
-      won: scenario.won,
-      scored,
-      config: lockedConfig,
-      consecutiveLossesBefore: lossesBefore,
-      nowMs: Date.now(),
-    });
-    launchRoundFromDraft({
-      label: scenario.label,
-      source: 'scenario',
-      participants: scored.scores,
-      lockedConfig,
-      scored,
-      draft,
-    });
+    if (needsArbitration && selection.kind === 'current') setTab('desk');
   };
 
   const supplementContext = () => {
@@ -433,157 +385,6 @@ export function App() {
     };
   };
 
-  const importSnapshot = (snapshot: MatchSnapshot, fileName: string, mode: 'live' | 'replay' = 'replay') => {
-    const current = currentRoundRef.current;
-    if (current && !current.card && !(mode === 'live' && current.source === 'scenario')) return;
-    if (mode === 'live' && launchedIds.current.has(snapshot.matchId)) {
-      setIntakeError('该对局已计入本晚。');
-      return;
-    }
-    const lockedConfig = config;
-    const result = processMatchSnapshot({
-      snapshot,
-      config: lockedConfig,
-      consecutiveLossesBefore: current?.source === 'snapshot' && current.card
-        ? current.draft.nextConsecutiveLosses : consecutiveLosses,
-      mode,
-      supplementSession: snapshot.origin === 'lcu-history' && mode === 'live' ? supplementContext() : undefined,
-      nowMs: Date.now(),
-    });
-    if (!result.ok) {
-      setIntakeError(result.eligibility.message);
-      return;
-    }
-    setIntakeError('');
-    setLastCollectedSnapshot(snapshot);
-    const ourRefs = snapshot.players
-      .filter((p) => p.teamId === snapshot.ourTeamId)
-      .map((p) => ({ playerId: p.playerId, displayName: p.displayName }));
-    if (mode === 'live' && ourRefs.length === 5) setPlayers(ourRefs);
-    launchRoundFromDraft({
-      label: fileName,
-      endedAtMs: snapshot.endedAtKnown !== false && Number.isFinite(Date.parse(snapshot.endedAt)) ? Date.parse(snapshot.endedAt) : undefined,
-      source: mode === 'live' ? 'snapshot' : 'replay',
-      participants: ourRefs,
-      lockedConfig,
-      scored: result.scored,
-      draft: result.draft,
-    });
-  };
-  importSnapshotRef.current = importSnapshot;
-
-  const toggleLcuWatcher = async () => {
-    if (!nativeMode) return;
-    if (lcuWatching) {
-      const handle = lcuWatcherRef.current;
-      lcuWatcherRef.current = null;
-      lcuCollectorRef.current = null;
-      if (handle) await handle.stop();
-      setLcuWatching(false);
-      setLcuStatusText('国服监听已停止');
-      return;
-    }
-
-    setLcuStatusText('正在探测 LeagueClientUx.exe…');
-    const handle = await startNativeLcuWatcher({
-      onStatus: (status) => {
-        setLcuWatching(status.connected);
-        setLcuStatusText(status.hint);
-      },
-      onPhase: (gameflowPhase) => {
-        const collector = lcuCollectorRef.current;
-        if (!collector) return;
-        void collector.handleGameflowPhase(gameflowPhase).then((res) => {
-          if (gameflowPhase === 'Lobby') {
-            const premade = collector.getCachedPremade();
-            if (premade.length === 5) {
-              setPlayers(premade);
-              setLcuStatusText('大厅已缓存 5 人五排名单（纯只读）');
-            }
-          }
-          if (!res) return;
-          if (res.status === 'collected' && res.snapshot) {
-            importSnapshotRef.current(res.snapshot, `实时结算 · ${res.snapshot.matchId}`, 'live');
-          } else if (res.status === 'manual_review' && res.eligibility) {
-            setIntakeError(res.eligibility.message);
-          }
-        });
-      },
-    });
-    lcuWatcherRef.current = handle;
-    if (handle.status.connected && handle.credentials) {
-      lcuCollectorRef.current = createReadOnlyCollector({
-        lcu: createTauriLcuClient(handle.credentials),
-      });
-      setLcuWatching(true);
-    } else {
-      setLcuWatching(false);
-    }
-  };
-
-  const ensureNativeCollector = async (): Promise<ReadOnlyMatchCollector | null> => {
-    if (!nativeMode) {
-      setIntakeError('读取客户端历史对局需要在 Windows 桌面端（Tauri）中运行。');
-      return null;
-    }
-    if (lcuCollectorRef.current) return lcuCollectorRef.current;
-    const discovery = await discoverNativeLcu();
-    if (discovery.status !== 'ready' || !discovery.credentials) {
-      setLcuStatusText(discovery.hint);
-      setIntakeError(discovery.hint);
-      return null;
-    }
-    const collector = createReadOnlyCollector({
-      lcu: createTauriLcuClient(discovery.credentials),
-    });
-    lcuCollectorRef.current = collector;
-    setLcuStatusText(`已连接国服大厅（纯只读端口 ${discovery.credentials.port}）`);
-    return collector;
-  };
-
-  const loadRecentHistory = async () => {
-    setHistoryLoading(true);
-    setIntakeError('');
-    try {
-      const collector = await ensureNativeCollector();
-      if (!collector) return;
-      const res = await collector.listRecentMatches(10);
-      setHistoryPuuid(res.ourPuuid);
-      setRecentMatches(res.matches);
-      if (res.matches.length === 0) {
-        setIntakeError('未从客户端读到近期历史对局，请确认已在国服大厅登录。');
-      }
-    } catch {
-      setIntakeError('读取历史对局失败，请确认国服客户端处于大厅状态。');
-    } finally {
-      setHistoryLoading(false);
-    }
-  };
-
-  const collectHistoryMatch = async (gameId: string) => {
-    if (!gameId || (round && !round.card)) return;
-    setHistoryLoading(true);
-    setIntakeError('');
-    try {
-      const collector = await ensureNativeCollector();
-      if (!collector) return;
-      const res = await collector.collectHistoricalMatch(gameId, {
-        ourPuuid: historyPuuid ?? undefined,
-      });
-      if (res.snapshot && (res.status === 'collected' || res.eligibility?.reason === 'not_five_stack')) {
-        importSnapshotRef.current(res.snapshot, `历史 #${gameId}`);
-      } else if (res.eligibility) {
-        setIntakeError(res.eligibility.message);
-      } else {
-        setIntakeError(`拉取历史对局 ${gameId} 失败（${res.reason ?? 'unknown'}）。`);
-      }
-    } catch {
-      setIntakeError(`拉取历史对局 ${gameId} 时发生异常，请重试。`);
-    } finally {
-      setHistoryLoading(false);
-    }
-  };
-
   const decide = (decision: ArbitrationDecision) => {
     const now = Date.now();
     const activeVoting = votingSessionRef.current;
@@ -596,339 +397,488 @@ export function App() {
     });
   };
 
-  const resetSession = () => {
+  const [armed, setArmed] = useState(false);
+  const armTonight = () => {
+    sessionStartedAt.current ??= Date.now();
+    setArmed(true);
+  };
+
+  function acceptLive(snapshot: MatchSnapshot, label: string) {
+    const current = currentRoundRef.current;
+    if (!sessionStartedAt.current || isRoundArbitrating(current)) return;
+    if (launchedIds.current.has(snapshot.matchId)) return;
+    const result = processMatchSnapshot({
+      snapshot, config, mode: 'live',
+      consecutiveLossesBefore: current?.draft.nextConsecutiveLosses ?? consecutiveLosses,
+      supplementSession: snapshot.origin === 'lcu-history' ? supplementContext() : undefined,
+    });
+    if (!result.ok) {
+      setIntakeError(result.eligibility.message);
+      return;
+    }
+    setIntakeError('');
+    const participants = snapshot.players.filter((p) => p.teamId === snapshot.ourTeamId);
+    if (!phaseIsPreMatch(phaseRef.current ?? '')) setPlayers(participants);
+    launchRoundFromDraft({
+      label, snapshot, participants, lockedConfig: config, scored: result.scored, draft: result.draft,
+      endedAtMs: snapshot.endedAtKnown === false ? undefined : Date.parse(snapshot.endedAt),
+    });
+  }
+  intakeLive.current = acceptLive;
+
+  function connectClient(): Promise<ReadOnlyMatchCollector | null> {
+    if (connection.current) return connection.current;
+    if (lcuCollectorRef.current && lcuWatcherRef.current) return Promise.resolve(phaseRef.current === null ? null : lcuCollectorRef.current);
+    const epoch = ++watcherEpoch.current;
+    const isCurrent = () => watcherEpoch.current === epoch;
+    setConnecting(true);
+    setClientStatus('正在连接大厅…');
+    phaseRef.current = null;
+    let ready: () => void = () => {};
+    const firstPhase = new Promise<void>((resolve) => { ready = resolve; });
+    let timeout: number | undefined;
+    const onPhase = (phase: GameflowPhase) => {
+      const collector = lcuCollectorRef.current;
+      if (!isCurrent() || !collector) return;
+      phaseRef.current = phase;
+      setClientPhase(phase);
+      ready();
+      const result = collector.handleGameflowPhase(phase);
+      if (phaseIsPreMatch(phase)) setLobbyPlayers(collector.getCachedPremade());
+      else if (phase === 'None') setLobbyPlayers([]);
+      void result.then((collected) => {
+        if (!isCurrent()) return;
+        if (phaseRef.current === phase) {
+          if (phaseIsPreMatch(phase)) setLobbyPlayers(collector.getCachedPremade());
+          else if (phase === 'None') setLobbyPlayers([]);
+        }
+        if (collected?.status === 'collected' && collected.snapshot) intakeLive.current(collected.snapshot, '实时结算');
+        if (collected?.status === 'manual_review' && collected.eligibility) setIntakeError(collected.eligibility.message);
+      }).catch(() => {
+        if (isCurrent() && !collector.isInGame()) setIntakeError('读取对局未完成，请在最近战绩中查看。');
+      });
+    };
+
+    const work = (async () => {
+      try {
+        if (lcuWatcherRef.current) await lcuWatcherRef.current.stop();
+        const handle = await startNativeLcuWatcher({
+          onCredentials: (credentials) => {
+            if (isCurrent()) lcuCollectorRef.current = createReadOnlyCollector({
+              lcu: createTauriLcuClient(credentials), nativeLive: true,
+            });
+          },
+          onPhase,
+          onLobbyChanged: () => {
+            if (!isCurrent() || phaseRef.current !== 'Lobby') return;
+            window.clearTimeout(lobbyRefresh.current);
+            lobbyRefresh.current = window.setTimeout(() => {
+              if (phaseRef.current === 'Lobby') onPhase('Lobby');
+            }, 160);
+          },
+          onStatus: (status) => {
+            if (!isCurrent()) return;
+            if (!status.connected) {
+              void lcuCollectorRef.current?.handleGameflowPhase('InProgress');
+              lcuCollectorRef.current = null;
+              phaseRef.current = null;
+              setClientPhase(null);
+              setLobbyPlayers([]);
+              setClientStatus('大厅尚未连接，请打开客户端后重试');
+              ready();
+            }
+            setWatching(status.connected);
+          },
+        });
+        if (!isCurrent()) { await handle.stop(); return null; }
+        lcuWatcherRef.current = handle;
+        if (!handle.status.connected || !lcuCollectorRef.current) { setWatching(false); return null; }
+        setWatching(true);
+        timeout = window.setTimeout(ready, 5_500);
+        await firstPhase;
+        if (!isCurrent()) return null;
+        if (phaseRef.current === null) {
+          setClientStatus('等待客户端更新大厅状态');
+          return null;
+        }
+        return lcuCollectorRef.current;
+      } catch {
+        if (isCurrent()) setClientStatus('连接大厅失败，请重试');
+        return null;
+      } finally {
+        window.clearTimeout(timeout);
+        if (isCurrent()) { connection.current = null; setConnecting(false); }
+      }
+    })();
+    connection.current = work;
+    return work;
+  }
+
+  async function startTonight() {
+    setIntakeError('');
+    armTonight();
+    if (!watching) await connectClient();
+  }
+  async function toggleWatcher() {
+    if (!watching) { await startTonight(); return; }
+    const handle = lcuWatcherRef.current;
+    watcherEpoch.current++;
+    void lcuCollectorRef.current?.handleGameflowPhase('InProgress');
+    lcuWatcherRef.current = null;
+    lcuCollectorRef.current = null;
+    phaseRef.current = null;
+    setClientPhase(null);
+    setWatching(false);
+    setConnecting(false);
+    setClientStatus('已暂停监听');
+    setLobbyPlayers([]);
+    await handle?.stop();
+  }
+
+  function selectRound(next: Selection) {
+    setSelection(next);
+    setSimulation(null);
+    setIntakeError('');
+    setTab('desk');
+    window.scrollTo({ top: 0, behavior: 'instant' });
+    setDrawer(false);
+    setRoundFocus((previous) => previous + 1);
+  }
+  function addHistoryEntry(snapshot: MatchSnapshot) {
+    const existing = replayRef.current.find((entry) => entry.snapshot.matchId === snapshot.matchId);
+    if (!existing) {
+      replayRef.current = [...replayRef.current, { snapshot, label: '客户端战绩 · ' + shortTime(Date.parse(snapshot.endedAt)) }]
+        .sort((a, b) => Date.parse(a.snapshot.endedAt) - Date.parse(b.snapshot.endedAt));
+      setReplays(replayRef.current);
+    } else if (existing.snapshot.origin === 'json-import') {
+      replayRef.current = replayRef.current.map((entry) => entry === existing ? { ...entry, snapshot } : entry);
+      setReplays(replayRef.current);
+    }
+    selectRound({ kind: 'replay', id: snapshot.matchId });
+  }
+
+  async function loadRecentHistory() {
+    setHistoryLoading(true);
+    setIntakeError('');
+    try {
+      const collector = await connectClient();
+      if (!collector) { setIntakeError(lcuWatcherRef.current?.status.connected ? '等待客户端更新大厅状态后再读战绩。' : '大厅尚未连接。'); return; }
+      const recent = await collector.listRecentMatches(10);
+      historyPuuid.current = recent.ourPuuid;
+      setRecentMatches(recent.matches);
+      if (!recent.matches.length) setIntakeError('最近未找到战绩。');
+    } catch {
+      setIntakeError(lcuCollectorRef.current?.isInGame() ? '这局打完后就能读取往局。' : '读取最近战绩失败，请重试。');
+    } finally { setHistoryLoading(false); }
+  }
+
+  async function collectHistory(gameId: string) {
+    const locked = rounds.find((record) => record.card.matchId === gameId);
+    if (locked) { selectRound({ kind: 'locked', index: locked.index }); return; }
+    const cached = replayRef.current.find((entry) => entry.snapshot.matchId === gameId);
+    if (cached?.snapshot.origin === 'lcu-history') { selectRound({ kind: 'replay', id: gameId }); return; }
+    setHistoryLoading(true);
+    setIntakeError('');
+    try {
+      const collector = await connectClient();
+      if (!collector) { setIntakeError(lcuWatcherRef.current?.status.connected ? '等待客户端更新大厅状态后再读战绩。' : '大厅尚未连接。'); return; }
+      const result = await collector.collectHistoricalMatch(gameId, { ourPuuid: historyPuuid.current ?? undefined });
+      if (result.snapshot && (result.status === 'collected' || result.eligibility?.reason === 'not_five_stack')) {
+        addHistoryEntry(result.snapshot);
+      } else setIntakeError(result.eligibility?.message ?? '暂时无法读取这场战绩，请重试。');
+    } catch {
+      setIntakeError(lcuCollectorRef.current?.isInGame() ? '这局打完后就能读取往局。' : '读取这场战绩失败，请重试。');
+    } finally { setHistoryLoading(false); }
+  }
+
+  async function importFiles(files: File[]) {
+    if (!files.length) return;
+    const incoming = await readReplayFiles(files);
+    const result = mergeReplayFiles(replayRef.current, incoming, (snapshot) =>
+      processMatchSnapshot({ snapshot, config, mode: 'replay', consecutiveLossesBefore: 0 }).ok);
+    replayRef.current = result.entries;
+    setReplays(result.entries);
+    const { imported, duplicate, broken, unsupported } = result.counts;
+    setImportStatus({ message: '成功 ' + imported + ' 份 · 重复 ' + duplicate + ' 份 · 损坏 ' + broken + ' 份' +
+      (unsupported ? ' · 无法试算 ' + unsupported + ' 份' : ''), details: result.details });
+    if (result.latestId) selectRound({ kind: 'replay', id: result.latestId });
+  }
+
+  function resetTonight() {
+    if (isRoundArbitrating(currentRoundRef.current)) return;
+    nightEpoch.current++;
+    setSessionId('night-' + Date.now());
     setRound(null);
+    if (!phaseIsPreMatch(phaseRef.current ?? '')) setPlayers([]);
     currentRoundRef.current = null;
     roundCounter.current = 1;
     sessionStartedAt.current = Date.now();
+    setArmed(true);
     latestLockedEnd.current = null;
     latestLockedEndKnown.current = true;
     launchedIds.current.clear();
-    setVotingState(null);
-    setDeliveryNotes({});
-    setRounds([]);
-    setConsecutiveLosses(0);
-    setSelectedIndex(null);
-    setReceipts({});
-    setCopyNote('');
-    setIntakeError('');
     deliveredRoundRef.current.clear();
     votingSessionRef.current = null;
-    voteBinding.current = null;
     votingRoundIndexRef.current = null;
-    setTab('desk');
-  };
-
-  const pushNightLedger = async (ledger: NightLedger): Promise<string> => {
-    const res = await notifier.notifyNightLedger(ledger);
-    if (res.send.status === 'delivered') {
-      return `已推送紫色收队总账单到 KOOK（msg_id=${res.send.msgId ?? 'ok'}）${res.clipboard.status === 'copied' ? '，并同步复制纯文本' : ''}。`;
-    }
-    if (res.clipboard.status === 'copied') {
-      return res.send.status === 'disabled'
-        ? '未配置 KOOK，已复制收队总账单纯文本到系统剪贴板。'
-        : `KOOK 推送未送达（${res.send.status}），已自动回退写入系统剪贴板。`;
-    }
-    return `推送状态：${res.send.status}，请直接复制上方收队战报纯文本。`;
-  };
-
-  const previewMode = selectedIndex === 0 && round && round.source !== 'snapshot' ? round.source : undefined;
-  const previewing = previewMode !== undefined;
-  const selectedCard: VerdictCard | null = previewing ? round?.card ?? null :
-    rounds.find((item) => item.index === selectedIndex)?.card ?? null;
-  const canHostDecide = hostCanDecide(votingSessionRef.current);
-  const arbitrating = isRoundArbitrating(round);
-  const plainText = selectedCard ? verdictToPlainText(selectedCard, { mode: previewMode }) : '';
-  const reportedYuan =
-    Object.values(receipts).reduce<number>((sum, fen) => sum + (fen ?? 0), 0) / 100;
-  const dueYuan = rounds.reduce((sum, item) => sum + item.card.totalPoolYuan, 0);
-
-  const copyText = async () => {
-    if (!plainText) return;
-    const clip = createRuntimeClipboard();
-    const ok = clip?.available ? await clip.copy(plainText) : false;
-    setCopyNote(
-      ok
-        ? '已复制最终判决书纯文本到系统剪贴板。'
-        : '剪贴板不可用，请直接选中下方文本框手动复制。',
-    );
-  };
-
-  if (phase === 'startup') {
-    return (
-      <StartupPanel
-        config={config}
-        players={players}
-        openingStatus={openingStatus}
-        onConfirm={confirmStartup}
-      />
-    );
+    voteBinding.current = null;
+    openingSessionRef.current = null;
+    setVotingState(null);
+    setRounds([]);
+    setDeliveryNotes({});
+    setConsecutiveLosses(0);
+    setReceipts({});
+    setOpeningStatus('');
+    selectRound(CURRENT);
   }
 
-  return (
-    <div className="shell">
-      <header className="topbar">
-        <div className="topbar__left">
-          <div className="brandmark brandmark--small">RR</div>
-          <span className="topbar__path">
-            峡谷红包局 <em>/</em> {NAV.find((item) => item.id === tab)?.label}
-          </span>
-        </div>
-        <div className="topbar__right">
-          {nativeMode && (
-            <button
-              type="button"
-              className={`btn ${lcuWatching ? 'btn--gold' : 'btn--ghost'} btn--small`}
-              onClick={toggleLcuWatcher}
-              title={lcuStatusText}
-            >
-              {lcuWatching ? '国服只读监听中' : '开启国服只读监听'}
-            </button>
-          )}
-          <span className={`badge ${config.kook ? 'badge--gold' : 'badge--quiet'}`}>
-            {config.kook
-              ? nativeMode
-                ? `KOOK ${kookWsConnected ? '实时已连' : '直推就绪'}`
-                : `KOOK 频道 ${config.kook.channelId}`
-              : '本地剪贴板模式'}
-          </span>
-          <button
-            type="button"
-            className="btn btn--ghost btn--small"
-            onClick={() => setPhase('startup')}
-            disabled={arbitrating}
-            title={arbitrating ? '本局仲裁中，额度与配置已锁定' : undefined}
-          >
-            回到启动定额
+  function applySettings(next: AppConfig) {
+    return applyRoundSettings(currentRoundRef.current, next, setConfig);
+  }
+  function applyAmounts(amounts: NightAmounts) {
+    if (applySettings({ ...config, amounts })) setEditAmounts(false);
+  }
+  function updateKook(prefs: KookPreferences, nextToken: string) {
+    const next = prefs.enabled && prefs.channelId && nextToken ? {
+      channelId: prefs.channelId, botToken: nextToken, userIdsByPlayerId: prefs.bindings,
+    } : undefined;
+    if (!applySettings({ ...config, kook: next })) return;
+    setKookPrefs(prefs);
+    setToken(nextToken);
+    if (next && next.channelId === config.kook?.channelId) {
+      openingSessionRef.current?.updateSettings(config.amounts, prefs.bindings, { botToken: next.botToken });
+    } else {
+      openingSessionRef.current = null;
+      setOpeningStatus('');
+    }
+  }
+  async function sendOpeningCard() {
+    if (isRoundArbitrating(currentRoundRef.current) || lobbyPlayers.length !== 5) return;
+    const entry = openingCardFor(config, lobbyPlayers);
+    if (!entry) return;
+    const { session } = entry;
+    openingSessionRef.current = session;
+    setOpeningStatus('正在发送认领卡…');
+    try {
+      const result = await entry.send();
+      if (openingSessionRef.current !== session) return;
+      if (result.status === 'delivered') setOpeningStatus('认领卡已发到 KOOK。');
+      else if (result.status === 'updated') setOpeningStatus('已更新原开盘卡。');
+      else if (result.state.publish === 'unknown') setOpeningStatus('首张开盘卡送达状态待确认，请查看 KOOK 频道。');
+      else if (result.state.publish === 'delivered') setOpeningStatus('原开盘卡更新未确认，请查看 KOOK 频道。');
+      else setOpeningStatus('认领卡未送达，请检查频道和机器人权限。');
+    } catch {
+      if (openingSessionRef.current === session) setOpeningStatus('认领卡操作未完成，请查看 KOOK 频道。');
+    }
+  }
+
+  const pending = isRoundArbitrating(round);
+  const currentPending = pending && selection.kind === 'current';
+  const selectedRecord = selection.kind === 'locked' ? rounds.find((r) => r.index === selection.index) : undefined;
+  const replay = selection.kind === 'replay' ? replays.find((entry) => entry.snapshot.matchId === selection.id) : undefined;
+  const roleOverrides = replay ? overrides[replay.snapshot.matchId] : undefined;
+  const hasOverrides = replay && modifiedReplays.current.has(replay.snapshot.matchId);
+  const previews = useMemo(() => replays.map((entry) => ({
+    ...entry, result: processMatchSnapshot({
+      snapshot: entry.snapshot, config: { ...config, scoringVersion: 'v2' }, mode: 'replay', consecutiveLossesBefore: 0, nowMs: 0,
+      roleOverrides: overrides[entry.snapshot.matchId],
+    }),
+  })), [replays, config, overrides]);
+  const previewResult = replay && previews.find((entry) => entry.snapshot.matchId === replay.snapshot.matchId)?.result;
+  const oldPreview = useMemo(() => replay && config.scoringVersion === 'v1' ? processMatchSnapshot({
+    snapshot: replay.snapshot, config, mode: 'replay', consecutiveLossesBefore: 0,
+  }) : undefined, [replay, config]);
+  const scenario = selection.kind === 'scenario' ? effectiveScenario(findScenario(selection.id), config.features) : null;
+  const scenarioDraft = scenario && evaluateMatch({
+    matchId: 'example-' + scenario.id, config, scored: buildScoredMatch(scenario, config.features),
+    won: scenario.won, consecutiveLossesBefore: scenario.id === 'fuse' ? 2 : 0, nowMs: 0,
+  });
+  const previewDraft = scenarioDraft || (previewResult && previewResult.ok ? previewResult.replayDraft : undefined);
+  const previewKey = previewDraft?.matchId ?? '';
+  const decision = simulation?.key === previewKey ? simulation.decision : DEFAULT_DECISION;
+  const card = previewDraft ? resolveArbitration(previewDraft, decision, { nowMs: 0 }) :
+    selectedRecord?.card ?? (selection.kind === 'current' ? round?.card : null);
+  const scored = previewDraft?.scored ?? selectedRecord?.scored ?? (selection.kind === 'current' ? round?.scored : undefined);
+  const snapshot = replay?.snapshot ?? selectedRecord?.snapshot ?? (selection.kind === 'current' ? round?.snapshot : undefined);
+  const previewMode = scenario ? 'scenario' : replay ? 'replay' : undefined;
+  const canSupplement = !pending && !hasOverrides && replay && canSupplementLiveMatch(replay.snapshot, supplementContext());
+  const plainText = card ? verdictToPlainText(card, { mode: previewMode }) : '';
+  const officialPlayers = Array.from(new Map(rounds.flatMap((r) => r.scored.scores).map((p) => [p.playerId, p])).values());
+  const ledger = buildSessionNightLedger({
+    sessionId, players: officialPlayers, rounds, receiptsFenByPlayerId: receipts, userIdsByPlayerId: kookPrefs.bindings,
+  });
+  const inGame = clientPhase !== null && IN_GAME.includes(clientPhase);
+  const lobbyState = inGame ? '对局进行中，结束后自动算分'
+    : phaseIsPreMatch(clientPhase ?? '') ? lobbyPlayers.length === 5 ? '已连接大厅 · 检测到 5 人，打完自动出结果'
+      : '已看到 ' + lobbyPlayers.length + '/5 人，等待队友进房'
+    : watching ? '监听中 · 进入组队大厅后自动记录队友' : clientStatus;
+  const dark = theme === 'dark' || (theme === 'system' && systemDark);
+
+  async function shareLedger() {
+    if (!config.kook) {
+      const copied = await createRuntimeClipboard()?.copy(nightLedgerToPlainText(ledger));
+      return copied ? '已复制收队总账单。' : '剪贴板暂不可用，请重试。';
+    }
+    const delivered = await notifier.notifyNightLedger(ledger, { copyToClipboard: config.copyToClipboard });
+    if (delivered.send.status === 'delivered') return '收队总账单已发送到 KOOK。';
+    if (delivered.send.status === 'already-delivered') {
+      const copied = delivered.clipboard.status === 'copied' || await createRuntimeClipboard()?.copy(nightLedgerToPlainText(ledger));
+      return copied ? 'KOOK 已有收队总账单，当前账单已复制。' : 'KOOK 已有收队总账单。';
+    }
+    if (delivered.clipboard.status === 'copied') return 'KOOK 发送未确认，已复制收队总账单。';
+    return 'KOOK 发送未确认，请检查连接。';
+  }
+
+  return <div className="app" data-theme={theme}
+    onDragOver={(event) => { if (event.dataTransfer.types.includes('Files')) event.preventDefault(); }}
+    onDrop={(event) => { if (event.dataTransfer.types.includes('Files')) event.preventDefault(); }}>
+    <header className="topbar">
+      <div className="topbar-inner">
+        <button className="brand" onClick={() => selectRound(CURRENT)} aria-label="今晚有吗，返回当前对局">
+          <span className="brand-mark" aria-hidden="true" /><strong>今晚有吗</strong>
+        </button>
+        <nav className="segments" aria-label="主导航" style={{ '--tab': NAV.findIndex((item) => item.id === tab) } as CSSProperties}>
+          {NAV.map((item) => <button key={item.id} aria-current={tab === item.id ? 'page' : undefined}
+            onClick={() => setTab(item.id)}>{item.label}{item.id === 'ledger' && rounds.length > 0 && <span className="nav-count">{rounds.length}</span>}</button>)}
+        </nav>
+        <div className="top-actions">
+          {nativeMode && <button className="btn small quiet connect" disabled={connecting} onClick={() => void toggleWatcher()}>
+            {watching && <i className="online-dot" aria-hidden="true" />}<span>{connecting ? '连接中' : watching ? '监听中' : '连接大厅'}</span>
+          </button>}
+          <button className="btn quiet small history-button" aria-haspopup="dialog" onClick={() => setDrawer(true)}>
+            <span aria-hidden="true">↺</span><span>往局 <span className="wide-label">/ 复盘</span></span>
+            {(replays.length + rounds.length > 0) && <small>{replays.length + rounds.length}</small>}
           </button>
-          <button type="button" className="btn btn--ghost btn--small" onClick={resetSession} disabled={arbitrating}>
-            重置本晚
+          <button className="btn quiet icon theme-button" aria-label={dark ? '切换浅色' : '切换深色'}
+            title={dark ? '切换浅色' : '切换深色'} onClick={() => setTheme(dark ? 'light' : 'dark')}>
+            {dark ? '☀' : '☾'}
           </button>
+          {theme !== 'system' && <button className="btn quiet icon system-button" title="主题跟随系统" aria-label="主题跟随系统"
+            onClick={() => setTheme('system')}>◐</button>}
         </div>
-      </header>
-
-      <div className="shell__body">
-        <aside className="rail" aria-label="会话导航">
-          <div className="rail__brand">
-            <span className="eyebrow">DESK REFEREE</span>
-            <strong>赛后裁判台</strong>
-            <small>{nativeMode ? 'v1.0 · Tauri 原生桌面端' : 'v1.0 · Web 预览模式'}</small>
-          </div>
-
-          <nav className="rail__nav" aria-label="页面导航">
-            {NAV.map((item) => (
-              <button
-                type="button"
-                key={item.id}
-                className={tab === item.id ? 'is-active' : ''}
-                aria-current={tab === item.id ? 'page' : undefined}
-                onClick={() => setTab(item.id)}
-                disabled={arbitrating && item.id === 'settings'}
-                title={arbitrating && item.id === 'settings' ? '本局仲裁中，设置已锁定' : undefined}
-              >
-                {item.label}
-              </button>
-            ))}
-          </nav>
-          {arbitrating && (
-            <p className="rail__hint" role="status">
-              本局仲裁中，额度与配置已锁定；结束或 5 分钟超时后才能修改。
-            </p>
-          )}
-
-          <section className="rail__block">
-            <h3>今晚金额</h3>
-            <p className="rail__amounts mono">
-              {config.amounts.lightYuan} / {config.amounts.heavyYuan} / {config.amounts.atonementYuan} / {config.amounts.consolationPerPlayerYuan}
-            </p>
-            <small>微躺 / 突破口 / 赎罪 / 安慰（元）</small>
-          </section>
-
-          <section className="rail__block">
-            <h3>开关</h3>
-            <ul className="rail__switches">
-              <li><span>MVP 豁免权</span><b className="mono">{config.features.mvpExemption ? 'ON' : 'OFF'}</b></li>
-              <li><span>高光免死金牌</span><b className="mono">{config.features.highlightImmunity ? 'ON' : 'OFF'}</b></li>
-              <li><span>3 连跪熔断</span><b className="mono">{config.features.losingStreakFuse ? 'ON' : 'OFF'}</b></li>
-              <li><span>剪贴板保底</span><b className="mono">{config.copyToClipboard ? 'ON' : 'OFF'}</b></li>
-            </ul>
-          </section>
-
-          <section className="rail__block rail__steps">
-            <h3>本局位置</h3>
-            <ol>
-              <li className="is-done">确认今晚金额</li>
-              <li className={round ? 'is-active' : ''}>采集与五路评分</li>
-              <li className={arbitrating ? 'is-active' : ''}>5 分钟仲裁</li>
-              <li className={selectedCard ? 'is-active' : ''}>锁定唯一最终卡</li>
-              <li className={tab === 'ledger' ? 'is-active' : ''}>收队总账单</li>
-            </ol>
-          </section>
-
-          <p className="rail__redline">
-            国服 ACE 红线：100% 纯只读大厅接口、零游戏内 Overlay、零内存读取与写入。
-          </p>
-        </aside>
-
-        <main className="workspace" id="main-content">
-          {nativeMode && lcuStatusText && tab === 'desk' && (
-            <p className="notice" role="status" style={{ marginBottom: 10 }}>
-              国服 LCU：{lcuStatusText}
-            </p>
-          )}
-          {openingStatus && tab === 'desk' && (
-            <p className="notice" role="status" style={{ marginBottom: 14 }}>
-              {openingStatus}
-            </p>
-          )}
-          {tab === 'desk' && (
-            <VerdictDesk
-              config={config}
-              round={round}
-              rounds={rounds}
-              selectedIndex={selectedIndex}
-              consecutiveLosses={consecutiveLosses}
-              intakeError={intakeError}
-              nativeMode={nativeMode}
-              recentMatches={recentMatches}
-              historyLoading={historyLoading}
-              canHostDecide={canHostDecide}
-              votingState={votingState}
-              deliveryNote={round ? deliveryNotes[round.index] ?? round.deliveryNote : ''}
-              canRecordReplay={Boolean(round?.source === 'replay' && lastCollectedSnapshot &&
-                canSupplementLiveMatch(lastCollectedSnapshot, supplementContext()))}
-              onRecordReplay={() => {
-                if (currentRoundRef.current?.source === 'replay' && lastCollectedSnapshot) {
-                  importSnapshot(lastCollectedSnapshot, round?.label ?? '补录对局', 'live');
-                }
-              }}
-              onSelectReplay={() => setSelectedIndex(0)}
-              lastSnapshot={lastCollectedSnapshot}
-              onLoadRecentHistory={loadRecentHistory}
-              onCollectHistoryMatch={collectHistoryMatch}
-              onStartScenario={startScenario}
-              onImportSnapshot={(snapshot, label) => importSnapshot(asJsonReplay(snapshot), label)}
-              onDecision={decide}
-              onSelectRound={setSelectedIndex}
-            />
-          )}
-          {tab === 'settings' && (
-            <SettingsPanel config={config} players={players} locked={arbitrating}
-              onApply={(next) => applyRoundSettings(currentRoundRef.current, next, setConfig)} />
-          )}
-          {tab === 'ledger' && (
-            <LedgerPanel
-              sessionId={sessionId}
-              config={config}
-              players={players}
-              rounds={rounds}
-              receipts={receipts}
-              onReceipt={(playerId, fen) => setReceipts((prev) => ({ ...prev, [playerId]: fen }))}
-              onPushLedger={pushNightLedger}
-            />
-          )}
-        </main>
-
-        <aside className="inspector" aria-label="KOOK 最终卡预览">
-          <div className="inspector__head">
-            <div>
-              <h2>{previewMode === 'scenario' ? '演练判决' : previewing ? '复盘判决' : '唯一最终判决书'}</h2>
-            </div>
-            <span className={`badge ${config.kook ? 'badge--gold' : 'badge--quiet'}`}>
-              {previewMode === 'scenario' ? '仅供演练' : previewing ? '仅供复盘' : config.kook ? '自动直推' : '剪贴板模式'}
-            </span>
-          </div>
-          <TicketCard
-            card={selectedCard}
-            previewMode={previewMode}
-            deliveryNote={previewing ? round?.deliveryNote :
-              selectedIndex === null ? '' : deliveryNotes[selectedIndex] ?? '正在交付…'}
-          />
-
-          <section className="inspector__section">
-            <div className="card__head">
-              <h3>剪贴板纯文本</h3>
-            </div>
-            <textarea
-              className="copytext mono"
-              readOnly
-              value={plainText}
-              aria-label="最终卡纯文本"
-              placeholder="锁定最终卡后生成纯文本"
-              rows={8}
-            />
-            <div className="inspector__actions">
-              <button
-                type="button"
-                className="btn btn--ghost btn--small"
-                onClick={copyText}
-                disabled={!selectedCard}
-              >
-                复制文本
-              </button>
-              <span className="inspector__hint">
-                {config.copyToClipboard ? '锁单自动保底复制' : '自动复制已关闭，可手动复制'}
-              </span>
-            </div>
-            {copyNote && <p className="notice" role="status">{copyNote}</p>}
-          </section>
-
-          <section className="inspector__section inspector__summary">
-            <div className="card__head">
-              <h3>本晚流水摘要</h3>
-              <span className="mono">{rounds.length} ROUNDS</span>
-            </div>
-            <div className="summarygrid">
-              <div>
-                <span>应发（已锁定卡）</span>
-                <strong className="mono">¥ {formatYuan(dueYuan)}</strong>
-              </div>
-              <div>
-                <span>已上报实际收款</span>
-                <strong className="mono">¥ {formatYuan(reportedYuan)}</strong>
-              </div>
-            </div>
-            <button
-              type="button"
-              className="btn btn--ghost btn--small"
-              onClick={() => setTab('ledger')}
-            >
-              查看收队总账单 →
-            </button>
-          </section>
-        </aside>
       </div>
+    </header>
 
-      {/* 赛后桌面角落 5 分钟迷你仲裁悬浮条（普通 DOM 浮层，非游戏内 Overlay） */}
-      {arbitrating && round && tab !== 'desk' && (
-        <aside className="arb-corner" aria-label="赛后 5 分钟迷你仲裁悬浮条">
-          <div className="arb-corner__head">
-            <strong>5 分钟仲裁进行中</strong>
-            <span className="mono">
-              {String(Math.floor(round.secondsLeft / 60)).padStart(2, '0')}:
-              {String(round.secondsLeft % 60).padStart(2, '0')}
-            </span>
+    <input className="file-input" aria-label="导入战绩文件" ref={fileInput} type="file" accept=".json,application/json" multiple
+      onChange={(event) => { void importFiles(Array.from(event.currentTarget.files ?? [])); event.currentTarget.value = ''; }} />
+
+    <main ref={main} className="main" id="main-content">
+      {pending && round && (tab !== 'desk' || !currentPending) && <div className="banner amber spread">
+        <span>第 {round.index} 局仲裁中 · 剩余 <time>{formatArbitrationClock(round.secondsLeft)}</time></span><button className="btn small quiet" onClick={() => selectRound(CURRENT)}>返回仲裁</button>
+      </div>}
+      {importStatus && !drawer && <div className="banner import-report">
+        <details><summary><span role="status">{importStatus.message}</span></summary><ul>{importStatus.details.map((item, i) => <li key={i}>{item}</li>)}</ul></details>
+        <button className="btn icon quiet" aria-label="关闭导入反馈" onClick={() => setImportStatus(null)}>×</button>
+      </div>}
+      {intakeError && !drawer && <div className="banner amber" role="status">{intakeError}</div>}
+      {tab === 'desk' && <>
+        {!card && !currentPending ? <DropArea className="card welcome" onFiles={(files) => void importFiles(files)}>
+          <div className="hero-mark brand-mark" aria-hidden="true" />
+          <h1 tabIndex={-1}>今晚有吗</h1>
+          <p>打完自动算五路公平分，谁发红包一目了然</p>
+          <AmountBar amounts={config.amounts} disabled={pending} editing={editAmounts && !pending} onApply={applyAmounts}
+            onToggle={() => setEditAmounts(!editAmounts)} />
+          {nativeMode ? <>
+            {!watching || !armed ? <button className="btn primary launch" disabled={connecting}
+              onClick={() => void startTonight()}>{connecting ? '正在连接大厅…' : '开始今晚开黑（自动算分）'}</button> : null}
+            {lobbyState && <p className="connection-note" role="status">{watching && <i className="online-dot" />} {lobbyState}</p>}
+            <div className="actions centered">
+              <button className="btn secondary" onClick={() => { setDrawer(true); void loadRecentHistory(); }}>查看最近战绩</button>
+              <button className="btn quiet" onClick={() => fileInput.current?.click()}>导入战绩文件</button>
+            </div>
+          </> : <div className="actions centered">
+            <button className="btn primary launch" onClick={() => fileInput.current?.click()}>导入战绩文件试算</button>
+            <button className="btn secondary" onClick={() => selectRound({ kind: 'scenario', id: 'carry' })}>看个示例局</button>
+          </div>}
+          <small className="drop-hint">也可以拖入一份或多份战绩文件</small>
+        </DropArea> : <>
+          {!currentPending && <AmountBar amounts={config.amounts} editing={editAmounts && !pending} disabled={pending}
+            onToggle={() => setEditAmounts(!editAmounts)} onApply={applyAmounts} />}
+          <div className="round-stack" key={previewKey || selectedRecord?.card.matchId || round?.draft.matchId}>
+            {previewMode && <div className="banner blue spread">
+              <span>离线试算 · 仅供查看分值与红包模拟，不计入今晚账单也不会发群</span>
+              {canSupplement && replay && <button className="btn small secondary" onClick={() => {
+                if (canSupplementLiveMatch(replay.snapshot, supplementContext()) && !isRoundArbitrating(currentRoundRef.current)) {
+                  acceptLive(replay.snapshot, '本晚补录');
+                  selectRound(CURRENT);
+                }
+              }}>补录计入今晚</button>}
+            </div>}
+            {currentPending && round && <ArbitrationCard round={round} vote={votingState} allowHost={hostCanDecide(votingSessionRef.current)} onDecide={decide} />}
+            {card && <>
+              <VerdictSummary card={card} preview={Boolean(previewMode)}>
+                {previewDraft && <SimulationControls draft={previewDraft} decision={decision}
+                  onChange={(next) => setSimulation({ key: previewKey, decision: next })} />}
+              </VerdictSummary>
+              <RoundActions key={card.matchId} text={plainText} snapshot={snapshot} desktop={nativeMode} />
+              {selection.kind === 'current' && round && deliveryNotes[round.index] && <p className="fine-print delivery">{deliveryNotes[round.index]}</p>}
+            </>}
+            {scored && <ScoreBoard scored={scored} snapshot={snapshot} overrides={roleOverrides}
+              previousScores={oldPreview?.ok ? oldPreview.scored.scores : undefined}
+              onOverride={replay ? (value) => {
+                setSimulation(null);
+                if (Object.keys(value).length) modifiedReplays.current.add(replay.snapshot.matchId);
+                setOverrides((previous) => ({ ...previous, [replay.snapshot.matchId]: value }));
+              } : undefined} />}
           </div>
-          <p className="arb-corner__text">
-            {round.draft.request?.kind === 'exemption'
-              ? `带飞局 · MVP @${round.draft.request.mvp.displayName} 可豁免 1 人`
-              : `争议局 · 针对 @${round.draft.request?.subject.displayName ?? ''} 的 4/4 全票表决`}
-          </p>
-          <div className="arb-corner__actions">
-            <button type="button" className="btn btn--gold btn--small" onClick={() => setTab('desk')}>
-              回到裁判台处理
-            </button>
-            <button
-              type="button"
-              className="btn btn--ghost btn--small"
-              onClick={() => decide({ kind: 'useDefault' })}
-              disabled={!canHostDecide}
-            >
-              维持默认
-            </button>
-          </div>
-        </aside>
-      )}
-    </div>
-  );
+        </>}
+        {replays.length + rounds.length > 1 && <nav className="quick-switch" aria-label="快捷切局">
+          {rounds.map((item) => <button className="btn secondary small" key={'locked-' + item.index}
+            aria-pressed={selectedRecord?.index === item.index || (selection.kind === 'current' && round?.index === item.index)}
+            onClick={() => selectRound({ kind: 'locked', index: item.index })}>
+            {String(item.index).padStart(2, '0')} {item.card.won ? '胜' : '负'} ¥{item.card.totalPoolYuan}
+          </button>)}
+          {previews.map((entry, i) => {
+            const result = entry.result.ok ? entry.result.draft.lockedCard : null;
+            return <button className="btn secondary small" key={entry.snapshot.matchId}
+              aria-pressed={replay?.snapshot.matchId === entry.snapshot.matchId}
+              onClick={() => selectRound({ kind: 'replay', id: entry.snapshot.matchId })}>
+              {String(i + 1).padStart(2, '0')} {entry.snapshot.winningTeamKnown === false ? '?' : entry.snapshot.winningTeamId === entry.snapshot.ourTeamId ? '胜' : '负'}
+              {' '}{result?.evidenceNotice ? '待核' : result?.totalPoolYuan ? '参考 ¥' + result.totalPoolYuan : '¥0'}
+            </button>;
+          })}
+        </nav>}
+      </>}
+      {tab === 'ledger' && <NightBill key={sessionId} ledger={ledger} count={rounds.length} connected={Boolean(config.kook)} locked={pending}
+        onBack={() => selectRound(CURRENT)} onReceipt={(id, fen) => setReceipts((previous) =>
+          updateReceiptForIdentity(previous, id, fen, officialPlayers, kookPrefs.bindings))}
+        onShare={shareLedger} onReset={resetTonight} />}
+      {tab === 'settings' && <NightSettings config={config} locked={pending}
+        players={lobbyPlayers.length ? lobbyPlayers : players} openingReady={lobbyPlayers.length === 5}
+        kook={kookPrefs} token={token}
+        onApply={applySettings} onKook={updateKook} onOpening={() => void sendOpeningCard()} onScenario={(id) => selectRound({ kind: 'scenario', id })}
+        openingStatus={openingStatus} />}
+    </main>
+
+    <MatchDrawer open={drawer} onClose={() => setDrawer(false)}>
+      <DropArea className="drop-block" onFiles={(files) => void importFiles(files)}>
+        <button className="btn secondary" onClick={() => fileInput.current?.click()}>导入战绩文件</button>
+        <small>支持多选和拖入</small>
+      </DropArea>
+      {importStatus && <div className="banner blue"><details><summary><span role="status">{importStatus.message}</span></summary>
+        <ul>{importStatus.details.map((item, i) => <li key={i}>{item}</li>)}</ul></details></div>}
+      {intakeError && <p className="banner amber" role="status">{intakeError}</p>}
+      <section className="drawer-section"><h3>今晚已锁定局</h3>
+        {rounds.length === 0 && <p className="muted">今晚暂无锁定对局</p>}
+        {rounds.map((item) => <button className="history-row" key={item.index} onClick={() => selectRound({ kind: 'locked', index: item.index })}>
+          <strong>第 {item.index} 局 · {item.card.won ? '胜' : '负'}</strong><span>¥{item.card.totalPoolYuan}</span>
+        </button>)}
+      </section>
+      <section className="drawer-section"><h3>最近战绩 / 已导入试算</h3>
+        {nativeMode && <button className="btn secondary small" disabled={historyLoading || inGame}
+          onClick={() => void loadRecentHistory()}>{historyLoading ? '读取中…' : '刷新客户端最近 10 局'}</button>}
+        {inGame && <p className="fine-print">对局结束后可刷新最近战绩。</p>}
+        {!replays.length && !recentMatches.length && <p className="muted">暂无复盘战绩</p>}
+        {[...replays].reverse().map((entry) => <button className="history-row" key={entry.snapshot.matchId}
+          onClick={() => selectRound({ kind: 'replay', id: entry.snapshot.matchId })}>
+          <strong>{entry.label}</strong><span>{entry.snapshot.winningTeamKnown === false ? '胜负待核' : entry.snapshot.winningTeamId === entry.snapshot.ourTeamId ? '胜' : '负'}</span>
+        </button>)}
+        {recentMatches.filter((item) => !replays.some((entry) => entry.snapshot.matchId === item.gameId) && !rounds.some((r) => r.card.matchId === item.gameId))
+          .map((item) => <button className="history-row" key={item.gameId} disabled={historyLoading || inGame}
+            onClick={() => void collectHistory(item.gameId)}>
+            <strong>{shortTime(item.gameCreationMs)} · {Math.round(item.durationMs / 60_000)} 分钟</strong>
+            <span>{item.won === null ? '胜负待核' : item.won ? '胜' : '负'}</span>
+          </button>)}
+      </section>
+    </MatchDrawer>
+  </div>;
 }

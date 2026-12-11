@@ -2,9 +2,12 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { SettingsPanel } from '../components/SettingsPanel';
-import { TicketCard } from '../components/TicketCard';
-import { VerdictDesk } from '../components/VerdictDesk';
+import { NightSettings, DEFAULT_KOOK } from '../components/NightSettings';
+import { ArbitrationCard, formatArbitrationClock, ScoreBoard, VerdictSummary } from '../components/RoundView';
+import { RoundActions } from '../components/MatchControls';
+import { NightBill, parseReceiptDraft, receiptDraftState } from '../components/NightBill';
+import { createSyntheticPanelSnapshot } from '../../../fixtures/panel-only-sample';
+import { createMatchExport, mergeReplayFiles, parseReplayFile, readReplayFiles } from './match-files';
 import sample from '../../shared/mock-match.json';
 import { AppConfigSchema, ROLES, type MatchSnapshot, type ScoredMatch } from '../../shared';
 import {
@@ -24,6 +27,9 @@ import {
   recordableRound,
   createRuntimeNotifier,
   createRuntimeOpeningSession,
+  createSessionNotifiers,
+  createSessionOpeningCards,
+  updateReceiptForIdentity,
   processMatchSnapshot,
 } from './session';
 import { evaluateMatch, resolveArbitration, type BillingDraft } from '../../billing';
@@ -200,20 +206,11 @@ test('桌面代点守卫覆盖启动、频道在线和真实断线，频道进�
     msg_id: 'online', user_id: '1000', value, target_id: '12345',
   } } } }, nowMs + 2).accepted, true);
   assert.equal(vote.getState().votes.length, 1);
-  const onlineDesk = renderToStaticMarkup(createElement(VerdictDesk, {
-    config, round: {
-      index: 1, label: '实时结算', source: 'snapshot', lockedConfig: config, scored: result.scored,
-      draft: result.draft, card: null, secondsLeft: 290, deadlineMs: result.draft.deadlineMs,
-      note: '', deliveryNote: '',
-    },
-    rounds: [], selectedIndex: null, consecutiveLosses: 0, intakeError: '', nativeMode: true,
-    recentMatches: [], historyLoading: false, lastSnapshot: snapshot, canHostDecide: hostCanDecide(vote),
-    votingState: vote.getState(), deliveryNote: '', canRecordReplay: false,
-    onRecordReplay() {}, onSelectReplay() {}, onLoadRecentHistory() {}, onCollectHistoryMatch() {},
-    onStartScenario() {}, onImportSnapshot() {}, onDecision() {}, onSelectRound() {},
+  const onlineDesk = renderToStaticMarkup(createElement(ArbitrationCard, {
+    round: toActiveRound(result.draft, 1), allowHost: hostCanDecide(vote), vote: vote.getState(), onDecide() {},
   }));
-  assert.match(onlineDesk, /KOOK 频道投票中 · 已投 1\/4/);
-  assert.match(onlineDesk, /<button[^>]*disabled=""[^>]*>4\/4 全票通过<\/button>/);
+  assert.match(onlineDesk, /群里正在投票 · 已投 1\/4/);
+  assert.match(onlineDesk, /<button[^>]*disabled=""[^>]*>4 人全票通过<\/button>/);
 
   assert.equal(authorizeHostDecision(vote, result.draft, approve, nowMs + 3), false);
   assert.equal(vote.getState().phase, 'channel');
@@ -227,35 +224,20 @@ test('桌面代点守卫覆盖启动、频道在线和真实断线，频道进�
   assert.equal(hostCanDecide(null), true);
 });
 
-test('裁判台渲染 V2 白盒展开入口与真实分路，复盘预览显示本地投递状态', () => {
+test('结果页只渲染一份评分，提供分数明细、离线金额和当前局的脱敏导出', () => {
   const config = AppConfigSchema.parse({});
   const snapshot = structuredClone(sample) as MatchSnapshot;
   const result = processMatchSnapshot({ snapshot, config, consecutiveLossesBefore: 0, mode: 'replay' });
-  assert.ok(result.ok);
-  const round = {
-    index: 0, label: '历史', source: 'replay' as const, lockedConfig: config, scored: result.scored,
-    draft: result.draft, card: result.draft.lockedCard, secondsLeft: 0, deadlineMs: null,
-    note: '', deliveryNote: '历史 / 离线复盘 · 不发 KOOK，不计入本晚与连败',
-  };
-  const desk = renderToStaticMarkup(createElement(VerdictDesk, {
-    config, round, rounds: [], selectedIndex: 0, consecutiveLosses: 0, intakeError: '',
-    nativeMode: false, historyLoading: false, recentMatches: [], lastSnapshot: snapshot,
-    canHostDecide: true, votingState: null, deliveryNote: round.deliveryNote,
-    canRecordReplay: true, onRecordReplay() {}, onSelectReplay() {}, onLoadRecentHistory() {},
-    onCollectHistoryMatch() {}, onStartScenario() {}, onImportSnapshot() {}, onDecision() {}, onSelectRound() {},
-  }));
-  assert.equal((desk.match(/aria-expanded="false"/g) ?? []).length, 5);
-  assert.match(desk, /开团硬辅/);
-  assert.match(desk, /对位缺项|己方缺项/);
-  assert.match(desk, /计入本晚并正式结算/);
-  assert.match(desk, /导出脱敏 JSON/);
-  assert.match(desk, /已锁定 0 局/);
-  const ticket = renderToStaticMarkup(createElement(TicketCard, {
-    card: round.card, previewMode: 'replay', deliveryNote: round.deliveryNote,
-  }));
-  assert.match(ticket, /辅助 · 模拟辅助（Leona）/);
-  assert.match(ticket, /不发 KOOK，不计入本晚与连败/);
-  assert.doesNotMatch(ticket, /推送仅模拟/);
+  assert.ok(result.ok && result.draft.lockedCard);
+  const score = renderToStaticMarkup(createElement(ScoreBoard, { scored: result.scored, snapshot }));
+  assert.equal((score.match(/aria-expanded="false"/g) ?? []).length, 5);
+  assert.match(score, /开团硬辅/);
+  assert.match(score, /双方结算数据|对位缺项|己方缺项/);
+  const verdict = renderToStaticMarkup(createElement(VerdictSummary, { card: result.draft.lockedCard, preview: true }));
+  assert.doesNotMatch(verdict, /五人公平评分/);
+  const actions = renderToStaticMarkup(createElement(RoundActions, { text: '试算战报', snapshot, desktop: false }));
+  assert.match(actions, /导出脱敏战绩/);
+  assert.match(actions, /复制战报发群/);
 });
 
 test('胜负证据未知时冻结金额与连败，收队账单不臆计胜负', () => {
@@ -378,12 +360,13 @@ test('P0-9 设置页已打开时收到仲裁仍封锁提交和 App 应用回调'
   assert.equal(isRoundArbitrating(round), true);
   let applied = previous;
   const apply = (config: typeof previous) => { applied = AppConfigSchema.parse(config); };
-  const html = renderToStaticMarkup(createElement(SettingsPanel, {
-    config: previous, players: result.scored.scores, locked: true,
+  const html = renderToStaticMarkup(createElement(NightSettings, {
+    config: previous, players: result.scored.scores, openingReady: false, locked: true, kook: DEFAULT_KOOK, token: '',
+    openingStatus: '', onKook() {}, onOpening() {}, onScenario() {},
     onApply: (nextConfig) => applyRoundSettings(round, nextConfig, (config) => { applied = AppConfigSchema.parse(config); }),
   }));
   assert.match(html, /仲裁进行中，配置已锁定/);
-  assert.match(html, /<button[^>]*disabled=""[^>]*>保存并应用配置<\/button>/);
+  assert.match(html, /<button[^>]*disabled=""[^>]*>保存金额<\/button>/);
   assert.equal(applyRoundSettings(round, next, (config) => apply(AppConfigSchema.parse(config))), false);
   assert.equal(applied.kook?.channelId, '12345');
   assert.equal(applyRoundSettings(null, next, (config) => apply(AppConfigSchema.parse(config))), true);
@@ -425,33 +408,246 @@ test('P0-10 两场无 KOOK 带飞局只接受本局候选，拒绝上一局选�
   assert.equal(waived.card?.totalPoolYuan, 0);
 });
 
-test('P1-5 点开历史账单时两侧同看首局，当前仲裁仍标注为第 2 局', () => {
-  const older = victoryDraft('older', 'TOP');
-  const first = finalizeActiveRound(toActiveRound(older, 1), { kind: 'useDefault' }, false, 1100);
+test('点开首局仍以首局快照导出，当前仲裁保留第 2 局的身份和时间', () => {
+  const firstSnapshot = { ...(structuredClone(sample) as MatchSnapshot), matchId: 'older' };
+  const secondSnapshot = { ...firstSnapshot, matchId: 'current' };
+  const older = victoryDraft(firstSnapshot.matchId, 'TOP');
+  const first = finalizeActiveRound({ ...toActiveRound(older, 1), snapshot: firstSnapshot }, { kind: 'useDefault' }, false, 1100);
   const record: LockedRoundRecord = recordableRound(first)!;
-  const current = toActiveRound(victoryDraft('current', 'UTILITY'), 2);
-  const desk = renderToStaticMarkup(createElement(VerdictDesk, {
-    config: current.lockedConfig, round: current, rounds: [record], selectedIndex: 1, consecutiveLosses: 0,
-    intakeError: '', nativeMode: true, recentMatches: [], historyLoading: false, lastSnapshot: null,
-    canHostDecide: true, votingState: null, deliveryNote: '', canRecordReplay: false,
-    onRecordReplay() {}, onSelectReplay() {}, onLoadRecentHistory() {}, onCollectHistoryMatch() {},
-    onStartScenario() {}, onImportSnapshot() {}, onDecision() {}, onSelectRound() {},
-  }));
-  assert.match(desk, /正在查看第 1 局/);
-  assert.match(desk, /返回第 2 局仲裁明细/);
+  const current = { ...toActiveRound(victoryDraft(secondSnapshot.matchId, 'UTILITY'), 2), snapshot: secondSnapshot };
+  const desk = renderToStaticMarkup(createElement(ScoreBoard, { scored: record.scored, snapshot: record.snapshot }));
   assert.match(desk, /older-TOP/);
   assert.doesNotMatch(desk, /current-TOP/);
-  assert.match(desk, /第 2 局 · 5 分钟仲裁/);
-  const backToCurrent = renderToStaticMarkup(createElement(VerdictDesk, {
-    config: current.lockedConfig, round: current, rounds: [record], selectedIndex: null, consecutiveLosses: 0,
-    intakeError: '', nativeMode: true, recentMatches: [], historyLoading: false, lastSnapshot: null,
-    canHostDecide: true, votingState: null, deliveryNote: '', canRecordReplay: false,
-    onRecordReplay() {}, onSelectReplay() {}, onLoadRecentHistory() {}, onCollectHistoryMatch() {},
-    onStartScenario() {}, onImportSnapshot() {}, onDecision() {}, onSelectRound() {},
+  const arbitration = renderToStaticMarkup(createElement(ArbitrationCard, {
+    round: current, vote: null, allowHost: true, onDecide() {},
   }));
-  assert.match(backToCurrent, /current-TOP/);
-  assert.doesNotMatch(backToCurrent, /正在查看第 1 局/);
-  const ticket = renderToStaticMarkup(createElement(TicketCard, { card: record.card }));
-  assert.match(ticket, /older-TOP/);
-  assert.doesNotMatch(ticket, /current-TOP/);
+  assert.match(arbitration, /第 2 局仲裁中/);
+  assert.match(arbitration, /04:30/);
+  assert.equal(JSON.parse(createMatchExport(record.snapshot!).content).matchId, 'older');
+  assert.equal(JSON.parse(createMatchExport(current.snapshot).content).matchId, 'current');
+});
+
+test('多选导入按时间排序，逐份区分成功、重复、损坏并清掉伪造的来源', async () => {
+  const first = { ...(structuredClone(sample) as MatchSnapshot), matchId: 'first', endedAt: '2026-01-01T12:00:00Z' };
+  const latest = { ...first, matchId: 'latest', endedAt: '2026-01-01T14:00:00Z', origin: 'live-lobby', panelOnlyTrusted: true };
+  const read = (name: string, value: unknown) => ({ name, text: async () => JSON.stringify(value) });
+  const broken = { ...first, timeline: { frames: [{ timestampMs: 0, participants: [{ participantId: 1 }] }], events: [] } };
+  const incoming = await readReplayFiles([read('latest.json', latest), read('broken.json', broken), read('first.json', first),
+    read('again.json', first)]);
+  const { entries, counts, latestId } = mergeReplayFiles([], incoming);
+  assert.deepEqual(counts, { imported: 2, duplicate: 1, broken: 1, unsupported: 0 });
+  assert.deepEqual(entries.map((entry) => entry.snapshot.matchId), ['first', 'latest']);
+  assert.equal(latestId, 'latest');
+  assert.equal(entries[1]?.snapshot.origin, 'json-import');
+  assert.equal(entries[1]?.snapshot.panelOnlyTrusted, undefined);
+  assert.throws(() => parseReplayFile({ ...first, players: [{ ...first.players[0], stats: { kills: 3 } }] }));
+});
+
+test('复盘草案可模拟付款，又在投票工厂与正式补录入口拒绝复用', () => {
+  const snapshot = liveArbitrationSnapshot();
+  const config = AppConfigSchema.parse({ kook: { channelId: '1234', botToken: 'synthetic' } });
+  const result = processMatchSnapshot({ snapshot, config, consecutiveLossesBefore: 0, mode: 'replay', nowMs: 1000 });
+  assert.ok(result.ok && result.replayDraft?.request);
+  assert.equal(createRuntimeVotingSession({
+    draft: result.replayDraft, config, players: result.scored.scores, nowMs: 1001,
+  }), null);
+  assert.equal(processMatchSnapshot({ snapshot, config, consecutiveLossesBefore: 0, mode: 'live',
+    roleOverrides: { [snapshot.players[0]!.playerId]: 'TOP' },
+  }).ok, false);
+});
+
+test('已核实实时面板可以结构性降级，未核实的实时快照及外部文件保持门禁', () => {
+  const snapshot = { ...(structuredClone(sample) as MatchSnapshot), origin: 'live-lobby' as const,
+    premadeVerified: true, panelOnlyTrusted: true, timeline: null };
+  const config = AppConfigSchema.parse({});
+  const live = processMatchSnapshot({ snapshot, config, consecutiveLossesBefore: 0, mode: 'live' });
+  assert.ok(live.ok && live.scored.structuralOmissions?.length);
+  const untrusted = processMatchSnapshot({ snapshot: { ...snapshot, panelOnlyTrusted: undefined }, config,
+    consecutiveLossesBefore: 0, mode: 'live' });
+  assert.ok(untrusted.ok);
+  assert.equal(untrusted.scored.structuralOmissions, undefined);
+  assert.equal(processMatchSnapshot({ snapshot: asJsonReplay(snapshot), config, consecutiveLossesBefore: 0, mode: 'live' }).ok, false);
+});
+
+test('R1 P0-2 ¥4 面板局的单边保护或任一对手核心字段缺失时拦为 ¥0', () => {
+  const config = AppConfigSchema.parse({});
+  const snapshot = createSyntheticPanelSnapshot();
+  const start = (match: MatchSnapshot, mode: 'live' | 'replay' = 'live') =>
+    processMatchSnapshot({ snapshot: match, config, consecutiveLossesBefore: 0, mode, nowMs: 0 });
+  const valid = start(snapshot);
+  assert.ok(valid.ok);
+  assert.equal(resolveArbitration(valid.draft, { kind: 'useDefault' }, { nowMs: 0 }).totalPoolYuan, 4);
+
+  const protections = [
+    (copy: MatchSnapshot) => copy.players.filter((p) => p.teamId === copy.ourTeamId)
+      .forEach((p) => Object.assign(p.stats, { allyHealing: 0, allyShielding: 0 })),
+    (copy: MatchSnapshot) => { copy.players[0]!.stats.allyHealing = 100; },
+    (copy: MatchSnapshot) => { copy.players[0]!.stats.challenges = { effectiveHealAndShielding: 100 }; },
+  ];
+  for (const change of protections) {
+    const oneSide = structuredClone(snapshot);
+    change(oneSide);
+    for (const mode of ['live', 'replay'] as const) {
+      const blocked = start(oneSide, mode);
+      assert.ok(blocked.ok);
+      assert.equal(blocked.draft.lockedCard?.totalPoolYuan, 0);
+      assert.match(blocked.draft.lockedCard?.evidenceNotice ?? '', /队友治疗\/护盾数据单边缺失/);
+    }
+  }
+
+  const core = ['kills', 'deaths', 'assists', 'damageToChampions', 'damageTaken', 'goldEarned', 'visionScore'] as const;
+  for (const panelOnlyTrusted of [true, false]) {
+    for (const field of core) {
+      const missing = structuredClone({ ...snapshot, panelOnlyTrusted });
+      const enemy = missing.players.find((p) => p.teamId !== missing.ourTeamId)!;
+      Reflect.deleteProperty(enemy.stats, field);
+      const blocked = start(missing);
+      assert.ok(blocked.ok, field);
+      assert.equal(blocked.draft.lockedCard?.totalPoolYuan, 0, field);
+      assert.match(blocked.draft.lockedCard?.evidenceNotice ?? '', /核心结算数据/);
+    }
+  }
+  const unreconciled = structuredClone(snapshot);
+  unreconciled.players[5]!.stats.missingKda = ['deaths'];
+  const blocked = start(unreconciled);
+  assert.ok(blocked.ok);
+  assert.match(blocked.draft.lockedCard?.evidenceNotice ?? '', /核心结算数据（阵亡）/);
+});
+
+test('R1 P0-7 改绑后修改到账清除旧键，账单为 1.50 元并可清空', () => {
+  const players = [
+    { playerId: 'synthetic-main', displayName: '队友 1' },
+    { playerId: 'synthetic-alt', displayName: '队友 1 小号' },
+    { playerId: 'synthetic-other', displayName: '队友 2' },
+  ];
+  const initial = updateReceiptForIdentity({ 'synthetic-other': 200 }, 'synthetic-main', 110, players);
+  const userIdsByPlayerId = { 'synthetic-main': '123', 'synthetic-alt': '123' };
+  const params = { sessionId: 'receipt-test', players, rounds: [], userIdsByPlayerId };
+  assert.equal(buildSessionNightLedger({ ...params, receiptsFenByPlayerId: initial }).players[0]?.receivedFen, 110);
+  const revised = updateReceiptForIdentity({ ...initial, 'synthetic-alt': 25 }, '123', 150, players, userIdsByPlayerId);
+  assert.deepEqual(revised, { '123': 150, 'synthetic-other': 200 });
+  assert.equal(buildSessionNightLedger({ ...params, receiptsFenByPlayerId: revised }).players[0]?.receivedFen, 150);
+  const cleared = updateReceiptForIdentity(revised, '123', null, players, userIdsByPlayerId);
+  assert.equal(buildSessionNightLedger({ ...params, receiptsFenByPlayerId: cleared }).players[0]?.receivedFen, null);
+});
+
+test('R1 P1-8 开盘卡和收队卡按连接复用，连续点击、配置变化和送达未知均不重复创建', async () => {
+  const config = AppConfigSchema.parse({ kook: { channelId: '123', botToken: 'synthetic' } });
+  const updated = AppConfigSchema.parse({ ...config, amounts: { ...config.amounts, lightYuan: 1 },
+    kook: { ...config.kook, userIdsByPlayerId: { 'synthetic-0': '321' } } });
+  const players = Array.from({ length: 5 }, (_, i) => ({ playerId: 'synthetic-' + i, displayName: '队友 ' + i }));
+  const posts: { url: string; body: Record<string, unknown> }[] = [];
+  const fetch: FetchLike = async (url, options) => {
+    posts.push({ url, body: JSON.parse(options.body) as Record<string, unknown> });
+    return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ code: 0, data: { msg_id: 'original-card' } }) };
+  };
+  const openingCards = createSessionOpeningCards('opening-session', fetch);
+  assert.equal(openingCards(config, players.slice(0, 4)), null);
+  const entry = openingCards(config, players);
+  assert.ok(entry);
+  const first = entry.send();
+  assert.equal(openingCards(config, [...players].reverse())?.send(), first);
+  assert.equal((await first).status, 'delivered');
+  assert.equal(openingCards(updated, players), entry);
+  assert.equal((await entry.send()).status, 'updated');
+  assert.deepEqual(posts.map((request) => request.url.split('/').slice(-1)[0]), ['create', 'update']);
+  assert.equal(posts[1]?.body.msg_id, 'original-card');
+  assert.equal(entry.session.getPersistentBindings()['synthetic-0'], '321');
+
+  let unknownPosts = 0;
+  const uncertain = createSessionOpeningCards('unknown-opening', async () => { unknownPosts++; throw new Error('timeout'); });
+  assert.equal((await uncertain(config, players)?.send())?.status, 'unknown');
+  assert.equal((await uncertain(updated, players)?.send())?.reason, 'already_unknown_no_repeat');
+  assert.equal(unknownPosts, 1);
+
+  posts.length = 0;
+  const notifiers = createSessionNotifiers('closing-session', { fetch });
+  const ledger = buildSessionNightLedger({ sessionId: 'closing-session', players, rounds: [], receiptsFenByPlayerId: {} });
+  const notifier = notifiers(config);
+  assert.equal(notifiers(updated), notifier);
+  assert.equal((await notifier.notifyNightLedger(ledger)).send.status, 'delivered');
+  assert.equal((await notifiers(updated).notifyNightLedger(ledger)).send.status, 'already-delivered');
+  const rotatedToken = AppConfigSchema.parse({
+    kook: { channelId: '123', botToken: 'rotated-token', userIdsByPlayerId: { p1: '1001' } },
+  });
+  assert.equal(notifiers(rotatedToken), notifier);
+  assert.equal((await notifiers(rotatedToken).notifyNightLedger(ledger)).send.status, 'already-delivered');
+  assert.equal(posts.length, 1);
+
+  const altPlayers = players.map((p, i) => i === 0 ? { playerId: 'p1-alt', displayName: '小号1' } : p);
+  const altRes = await openingCards(rotatedToken, altPlayers)?.send();
+  assert.equal(altRes?.status, 'updated');
+  assert.equal(posts.filter((request) => request.url.includes('message/create')).length, 1);
+  assert.equal(posts.filter((request) => request.url.includes('message/update')).length, 1);
+});
+
+test('R1 P1-9 只有该局真实五人名单能启用开盘按钮，五条历史绑定与离队后均不能发卡', () => {
+  const bindings = Object.fromEntries(Array.from({ length: 5 }, (_, i) => ['synthetic-' + i, String(1000 + i)]));
+  const config = AppConfigSchema.parse({ kook: { channelId: '123', botToken: 'synthetic', userIdsByPlayerId: bindings } });
+  const props = { config, locked: false, kook: { enabled: true, channelId: '123', bindings }, token: 'synthetic',
+    openingStatus: '', onApply() {}, onKook() {}, onOpening() {}, onScenario() {} };
+  const withoutLobby = renderToStaticMarkup(createElement(NightSettings, { ...props, players: [], openingReady: false }));
+  assert.match(withoutLobby, /<button[^>]*disabled=""[^>]*>发送开盘认领卡<\/button>/);
+  assert.match(withoutLobby, /进入 5 人组队大厅后即可发送开盘认领卡/);
+  const players = Object.keys(bindings).map((playerId) => ({ playerId, displayName: playerId }));
+  const leftLobby = renderToStaticMarkup(createElement(NightSettings, { ...props, players, openingReady: false }));
+  assert.match(leftLobby, /<button[^>]*disabled=""[^>]*>发送开盘认领卡<\/button>/);
+  const withLobby = renderToStaticMarkup(createElement(NightSettings, { ...props, players, openingReady: true }));
+  assert.doesNotMatch(withLobby, /<button[^>]*disabled=""[^>]*>发送开盘认领卡<\/button>/);
+});
+
+test('R1 P1-10 自己导出的负数身份占位能重导入，负数时间轴引用与未标注占位被拒绝', () => {
+  const snapshot = createSyntheticPanelSnapshot();
+  snapshot.players[0]!.participantId = -1;
+  snapshot.players[0]!.participantIdKnown = false;
+  const exported = JSON.parse(createMatchExport(snapshot).content);
+  assert.equal(parseReplayFile(exported).players[0]?.participantId, -1);
+  assert.equal(parseReplayFile(exported).players[0]?.participantIdKnown, false);
+  assert.throws(() => parseReplayFile({ ...exported, players: [
+    { ...exported.players[0], participantIdKnown: true }, ...exported.players.slice(1),
+  ] }));
+  assert.throws(() => parseReplayFile({ ...exported, timeline: { frames: [],
+    events: [{ type: 'multiKill', timestampMs: 10, participantId: -1, count: 5 }],
+  } }));
+  const live = processMatchSnapshot({ snapshot, config: AppConfigSchema.parse({}), consecutiveLossesBefore: 0, nowMs: 0 });
+  assert.ok(live.ok);
+  assert.match(live.draft.lockedCard?.evidenceNotice ?? '', /时间轴身份无法核实/);
+});
+
+test('R1 P1-13 到账严格解析非负两位小数，初始账单展示已入账金额及未上报占位', () => {
+  assert.equal(parseReceiptDraft(''), null);
+  assert.equal(parseReceiptDraft('0'), 0);
+  assert.equal(parseReceiptDraft('1.5'), 150);
+  assert.equal(parseReceiptDraft('1.01'), 101);
+  for (const input of ['1.234', '-1', 'abc', '1.', '.2', ' 2', '1e2']) assert.equal(parseReceiptDraft(input), undefined);
+  const ledger = buildSessionNightLedger({ sessionId: 'input', rounds: [], receiptsFenByPlayerId: { a: 150 },
+    players: [{ playerId: 'a', displayName: '队友甲' }, { playerId: 'b', displayName: '队友乙' }],
+  });
+  const draft = receiptDraftState(ledger.players, { a: { text: '1.234', committed: 150 } });
+  assert.equal(draft.rows[0]?.text, '1.234');
+  assert.equal(draft.rows[0]?.valid, false);
+  assert.equal(draft.hasInvalidDraft, true);
+  assert.equal(receiptDraftState(ledger.players, { a: { text: '-1', committed: 110 } }).hasInvalidDraft, false);
+  const bill = renderToStaticMarkup(createElement(NightBill, { ledger, count: 1, connected: false, locked: false,
+    onBack() {}, onReceipt() {}, async onShare() { return ''; }, onReset() {},
+  }));
+  assert.match(bill, /aria-label="队友甲实际到账（元）"[^>]*type="text"[^>]*value="1.5"/);
+  assert.match(bill, /aria-label="队友乙实际到账（元）"[^>]*type="text"[^>]*value=""/);
+});
+
+test('R1 P1-14/P2-1/P2-2 分路完整的复盘可校正，结果主标题可聚焦且仲裁共用时钟格式', () => {
+  const snapshot = createSyntheticPanelSnapshot();
+  const result = processMatchSnapshot({ snapshot, config: AppConfigSchema.parse({}), mode: 'replay',
+    consecutiveLossesBefore: 0, nowMs: 0 });
+  assert.ok(result.ok && result.draft.lockedCard);
+  assert.equal(result.scored.billingEligibility?.roleConflict, false);
+  const scores = renderToStaticMarkup(createElement(ScoreBoard, { scored: result.scored, snapshot, onOverride() {} }));
+  assert.match(scores, /校正分路试算/);
+  const official = renderToStaticMarkup(createElement(ScoreBoard, { scored: result.scored, snapshot }));
+  assert.doesNotMatch(official, /校正分路试算/);
+  const resultMarkup = renderToStaticMarkup(createElement(VerdictSummary, { card: result.draft.lockedCard, preview: true }));
+  assert.match(resultMarkup, /<h1 tabindex="-1">/i);
+  assert.equal(formatArbitrationClock(300), '05:00');
+  assert.equal(formatArbitrationClock(61), '01:01');
+  assert.equal(formatArbitrationClock(7), '00:07');
 });

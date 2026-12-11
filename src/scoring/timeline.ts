@@ -216,11 +216,19 @@ export function analyzeTimeline(
   const isolatedDeathByParticipantId = new Map<number, number>();
   const highlights: MatchHighlight[] = [];
   const timeline = match.timeline;
+  const highlightImmunity = options.highlightImmunity ?? true;
+  if (highlightImmunity && !legacy) {
+    for (const player of match.players) {
+      if (player.teamId !== match.ourTeamId || player.participantIdKnown === false || !(player.stats.pentakills! > 0) ||
+          timeline?.events.some((event) => event.type === 'multiKill' && event.count >= 5 && event.participantId === player.participantId)) continue;
+      immuneParticipantIds.add(player.participantId);
+      highlights.push({ timestampMs: match.durationMs, description: `${player.displayName} 获得五杀，触发高光免死金牌（结算面板）` });
+    }
+  }
   if (!timeline) {
     return { immuneParticipantIds, uncertainImmuneParticipantIds, isolatedDeathByParticipantId, highlights };
   }
 
-  const highlightImmunity = options.highlightImmunity ?? true;
   const isolatedDistance = options.isolatedDeathDistance ?? DEFAULT_ISOLATED_DISTANCE;
   const minTs = options.isolatedDeathMinTimestampMs ?? ISOLATED_DEATH_MIN_MS;
   const consequenceWindowMs =

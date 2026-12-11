@@ -186,47 +186,45 @@ export interface NativeLcuWatcherHandle {
 
 /** 启动国服 LCU 纯只读 WebSocket phase 监听（对局进行中零轮询）。 */
 export async function startNativeLcuWatcher(params: {
+  onCredentials?: (credentials: NativeLcuCredentials) => void;
   onPhase: (phase: GameflowPhase) => void;
+  onLobbyChanged?: () => void;
   onStatus?: (status: NativeLcuStatus) => void;
   transport?: TauriTransport;
 }): Promise<NativeLcuWatcherHandle> {
   const transport = params.transport ?? defaultTransport;
   const discovery = await discoverNativeLcu(transport);
   if (discovery.status !== 'ready' || !discovery.credentials) {
-    const status: NativeLcuStatus = {
-      connected: false,
-      port: null,
-      hint: discovery.hint,
-    };
+    const status = { connected: false, port: null, hint: discovery.hint };
     params.onStatus?.(status);
-    return {
-      status,
-      credentials: null,
-      async stop() {},
-    };
+    return { status, credentials: null, async stop() {} };
   }
 
-  const unlistenPhase = await transport.listen<GameflowPhase>('lcu-gameflow-phase', (event) => {
-    params.onPhase(event.payload);
-  });
-  const unlistenStatus = await transport.listen<NativeLcuStatus>('lcu-status', (event) => {
-    params.onStatus?.(event.payload);
-  });
-
-  const status = await transport.invoke<NativeLcuStatus>('lcu_watcher_start');
-  params.onStatus?.(status);
+  params.onCredentials?.(discovery.credentials);
+  const unlisten: UnlistenFn[] = [];
+  let status: NativeLcuStatus;
+  try {
+    unlisten.push(await transport.listen<GameflowPhase>('lcu-gameflow-phase', (event) => params.onPhase(event.payload)));
+    if (params.onLobbyChanged) {
+      unlisten.push(await transport.listen('lcu-lobby-changed', () => params.onLobbyChanged?.()));
+    }
+    unlisten.push(await transport.listen<NativeLcuStatus>('lcu-status', (event) => params.onStatus?.(event.payload)));
+    status = await transport.invoke<NativeLcuStatus>('lcu_watcher_start');
+  } catch (error) {
+    unlisten.forEach((clear) => clear());
+    throw error;
+  }
 
   return {
     status,
     credentials: discovery.credentials,
     async stop(): Promise<void> {
-      unlistenPhase();
-      unlistenStatus();
-      try {
-        await transport.invoke('lcu_watcher_stop');
-      } catch {
-        // 忽略关闭期间的清理异常
-      }
+      unlisten.forEach((clear) => clear());
+      await transport.invoke('lcu_watcher_stop').catch(() => {});
     },
   };
+}
+
+export function saveNativeAnonymizedJson(filename: string, content: string, transport: TauriTransport = defaultTransport): Promise<string> {
+  return transport.invoke<string>('save_anonymized_json', { filename, content });
 }

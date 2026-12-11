@@ -13,10 +13,11 @@ use rustls::{DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use serde::Serialize;
 use serde_json::Value;
 use std::process::Command;
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, State};
-use tokio::sync::Mutex;
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -35,19 +36,37 @@ const ALLOWED_LCU_GET_PREFIXES: &[&str] = &[
     "/lol-summoner/v1/current-summoner",
     "/lol-end-of-game/v1/eog-stats-block",
     "/lol-match-history/v1/games/",
+    "/lol-match-history/v1/game-timelines/",
     "/lol-match-history/v1/products/lol/",
     "/entitlements/v1/token",
 ];
 
 const GAMEFLOW_WS_EVENT: &str = "OnJsonApiEvent_lol-gameflow_v1_gameflow-phase";
+const LOBBY_WS_EVENT: &str = "OnJsonApiEvent_lol-lobby_v2_lobby";
+const PHASE_UNKNOWN: u8 = 0;
+const PHASE_SAFE: u8 = 1;
+const PHASE_IN_GAME: u8 = 2;
+const PHASE_LOBBY: u8 = 3;
+
+fn phase_code(phase: &str) -> u8 {
+    match phase {
+        "InProgress" | "GameStart" | "Reconnect" => PHASE_IN_GAME,
+        "Lobby" => PHASE_LOBBY,
+        "None" | "Matchmaking" | "ReadyCheck" | "ChampSelect" | "WaitingForStats"
+        | "PreEndOfGame" | "EndOfGame" | "TerminatedInError" => PHASE_SAFE,
+        _ => PHASE_UNKNOWN,
+    }
+}
 
 pub fn is_allowed_lcu_get_path(path: &str) -> bool {
-    if !path.starts_with('/') || path.contains("..") || path.contains("://") {
+    let lower = path.to_ascii_lowercase();
+    if !path.starts_with('/') || ["..", "://", "%2e", "%2f", "%5c", "\\"]
+        .iter().any(|token| lower.contains(*token)) {
         return false;
     }
     ALLOWED_LCU_GET_PREFIXES
         .iter()
-        .any(|prefix| path.starts_with(prefix))
+        .any(|prefix| if prefix.ends_with('/') { path.starts_with(*prefix) } else { path == *prefix })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -75,13 +94,37 @@ pub struct LcuWatcherStatus {
 
 pub struct LcuWatcherState {
     task: Mutex<Option<JoinHandle<()>>>,
+    phase: AtomicU8,
+    phase_tx: watch::Sender<u8>,
+    restricted_epoch: AtomicU64,
+    port: AtomicU16,
 }
 
 impl Default for LcuWatcherState {
     fn default() -> Self {
+        let (phase_tx, _) = watch::channel(PHASE_UNKNOWN);
         Self {
             task: Mutex::new(None),
+            phase: AtomicU8::new(PHASE_UNKNOWN),
+            phase_tx,
+            restricted_epoch: AtomicU64::new(0),
+            port: AtomicU16::new(0),
         }
+    }
+}
+
+fn allows_http(phase: u8) -> bool {
+    matches!(phase, PHASE_SAFE | PHASE_LOBBY)
+}
+
+impl LcuWatcherState {
+    fn set_phase(&self, next: u8) {
+        if !allows_http(next) {
+            // Requests stay cancelled even if a later event reopens access before they wake.
+            self.restricted_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        self.phase.store(next, Ordering::Release);
+        let _ = self.phase_tx.send_replace(next);
     }
 }
 
@@ -197,11 +240,44 @@ pub async fn lcu_discover() -> Result<LcuDiscoveryResult, String> {
 
 /// 100% 纯只读（硬编码 GET）本地回环 LCU 请求，严格校验白名单路径。
 #[tauri::command]
-pub async fn lcu_get_json(port: u16, password: String, path: String) -> Result<Value, String> {
+pub async fn lcu_get_json(
+    state: State<'_, LcuWatcherState>,
+    port: u16,
+    password: String,
+    path: String,
+) -> Result<Value, String> {
+    let epoch = state.restricted_epoch.load(Ordering::Acquire);
+    let phase_rx = state.phase_tx.subscribe();
+    if state.port.load(Ordering::Acquire) != port || !allows_http(state.phase.load(Ordering::Acquire)) {
+        return Err("client_phase_unavailable".to_string());
+    }
+    request_lcu_json(port, &password, &path, phase_rx, &state.restricted_epoch, epoch).await
+}
+
+async fn wait_until_restricted(
+    phase_rx: &mut watch::Receiver<u8>,
+    restricted_epoch: &AtomicU64,
+    request_epoch: u64,
+) {
+    loop {
+        let phase = *phase_rx.borrow_and_update();
+        if !allows_http(phase) || restricted_epoch.load(Ordering::Acquire) != request_epoch {
+            return;
+        }
+        if phase_rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn request_lcu_json(
+    port: u16, password: &str, path: &str, mut phase_rx: watch::Receiver<u8>,
+    restricted_epoch: &AtomicU64, request_epoch: u64,
+) -> Result<Value, String> {
     if port == 0 {
         return Err("invalid_lcu_port".to_string());
     }
-    if !is_allowed_lcu_get_path(&path) {
+    if !is_allowed_lcu_get_path(path) {
         return Err("disallowed_lcu_path".to_string());
     }
 
@@ -209,26 +285,34 @@ pub async fn lcu_get_json(port: u16, password: String, path: String) -> Result<V
     let url = format!("https://127.0.0.1:{port}{path}");
 
     let client = reqwest::Client::builder()
+        .no_proxy()
         .danger_accept_invalid_certs(true) // 仅限 127.0.0.1 本地 LCU 自签名证书
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|_| "lcu_http_client_failed".to_string())?;
 
-    let resp = client
-        .get(&url)
+    let request = client.get(&url)
         .header("Authorization", format!("Basic {auth}"))
-        .header("Accept", "application/json")
-        .send()
-        .await
-        .map_err(|_| "lcu_request_failed".to_string())?;
+        .header("Accept", "application/json");
+    let resp = tokio::select! {
+        biased;
+        _ = wait_until_restricted(&mut phase_rx, restricted_epoch, request_epoch) => {
+            return Err("client_phase_unavailable".to_string());
+        }
+        sent = request.send() => sent.map_err(|_| "lcu_request_failed".to_string())?,
+    };
 
     if !resp.status().is_success() {
         return Err(format!("lcu_http_{}", resp.status().as_u16()));
     }
-    resp.json::<Value>()
-        .await
-        .map_err(|_| "lcu_invalid_json".to_string())
+    tokio::select! {
+        biased;
+        _ = wait_until_restricted(&mut phase_rx, restricted_epoch, request_epoch) => {
+            Err("client_phase_unavailable".to_string())
+        }
+        decoded = resp.json::<Value>() => decoded.map_err(|_| "lcu_invalid_json".to_string()),
+    }
 }
 
 /// 仅限 127.0.0.1 回环 LCU 自签名证书校验器。
@@ -287,7 +371,7 @@ impl ServerCertVerifier for LoopbackSelfSignedVerifier {
     }
 }
 
-/// 启动 LCU 本地只读 WebSocket 监听：仅订阅 gameflow-phase，对局进行中零轮询。
+/// 启动只读 WebSocket，订阅阶段和组队名单变更，对局进行中零轮询。
 #[tauri::command]
 pub async fn lcu_watcher_start(
     app: AppHandle,
@@ -296,6 +380,15 @@ pub async fn lcu_watcher_start(
     let discovery = tokio::task::spawn_blocking(discover_lcu_process)
         .await
         .map_err(|_| "lcu_discover_failed".to_string())?;
+
+    let mut guard = state.task.lock().await;
+    state.port.store(0, Ordering::Release);
+    state.set_phase(PHASE_UNKNOWN);
+    if let Some(existing) = guard.take() {
+        existing.abort();
+        let _ = existing.await;
+    }
+    state.set_phase(PHASE_UNKNOWN);
 
     let Some(creds) = discovery.credentials else {
         let status = LcuWatcherStatus {
@@ -306,11 +399,6 @@ pub async fn lcu_watcher_start(
         let _ = app.emit("lcu-status", &status);
         return Ok(status);
     };
-
-    let mut guard = state.task.lock().await;
-    if let Some(existing) = guard.take() {
-        existing.abort();
-    }
 
     let ws_url = format!("wss://127.0.0.1:{}/", creds.port);
     let mut request = ws_url
@@ -347,6 +435,7 @@ pub async fn lcu_watcher_start(
         }
     };
 
+    state.port.store(creds.port, Ordering::Release);
     let connected = LcuWatcherStatus {
         connected: true,
         port: Some(creds.port),
@@ -354,54 +443,37 @@ pub async fn lcu_watcher_start(
     };
     let _ = app.emit("lcu-status", &connected);
 
-    let app_clone = app.clone();
-    let creds_clone = creds.clone();
     let handle = tokio::spawn(async move {
+        let phase_state = app.state::<LcuWatcherState>();
         let (mut write, mut read) = ws_stream.split();
-        let subscribe = format!("[5, \"{GAMEFLOW_WS_EVENT}\"]");
-        if write.send(Message::Text(subscribe)).await.is_err() {
-            let _ = app_clone.emit(
-                "lcu-status",
-                LcuWatcherStatus {
-                    connected: false,
-                    port: Some(creds_clone.port),
-                    hint: "LCU 事件订阅失败，已断开。".to_string(),
-                },
-            );
-            return;
-        }
-
-        // 刚连上时只读一次当前 phase，便于如果已在 Lobby 立刻缓存 5 人名单
-        if let Ok(phase_val) = lcu_get_json(
-            creds_clone.port,
-            creds_clone.password.clone(),
-            "/lol-gameflow/v1/gameflow-phase".to_string(),
-        )
-        .await
-        {
-            if let Some(phase) = phase_val.as_str() {
-                let _ = app_clone.emit("lcu-gameflow-phase", phase);
-            }
-        }
-
-        while let Some(item) = read.next().await {
-            match item {
-                Ok(Message::Text(text)) => {
-                    if let Some(phase) = parse_lcu_gameflow_ws_frame(&text) {
-                        let _ = app_clone.emit("lcu-gameflow-phase", phase);
+        let gameflow = format!("[5, \"{GAMEFLOW_WS_EVENT}\"]");
+        let lobby = format!("[5, \"{LOBBY_WS_EVENT}\"]");
+        if write.send(Message::Text(gameflow)).await.is_ok() && write.send(Message::Text(lobby)).await.is_ok() {
+            // An unknown phase stays closed until the client supplies a phase event.
+            while let Some(item) = read.next().await {
+                match item {
+                    Ok(Message::Text(text)) => {
+                        if let Some(phase) = parse_lcu_gameflow_ws_frame(&text) {
+                            phase_state.set_phase(phase_code(&phase));
+                            let _ = app.emit("lcu-gameflow-phase", phase);
+                        } else if phase_state.phase.load(Ordering::Acquire) == PHASE_LOBBY
+                            && text.contains(LOBBY_WS_EVENT) {
+                            let _ = app.emit("lcu-lobby-changed", ());
+                        }
                     }
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    _ => {}
                 }
-                Ok(Message::Close(_)) | Err(_) => break,
-                _ => {}
             }
         }
-
-        let _ = app_clone.emit(
+        phase_state.set_phase(PHASE_UNKNOWN);
+        phase_state.port.store(0, Ordering::Release);
+        let _ = app.emit(
             "lcu-status",
             LcuWatcherStatus {
                 connected: false,
                 port: None,
-                hint: "本地国服大厅连接已断开。".to_string(),
+                hint: "本地大厅连接已断开。".to_string(),
             },
         );
     });
@@ -416,9 +488,14 @@ pub async fn lcu_watcher_stop(
     state: State<'_, LcuWatcherState>,
 ) -> Result<(), String> {
     let mut guard = state.task.lock().await;
+    state.port.store(0, Ordering::Release);
+    state.set_phase(PHASE_UNKNOWN);
     if let Some(existing) = guard.take() {
         existing.abort();
+        let _ = existing.await;
     }
+    state.set_phase(PHASE_UNKNOWN);
+    state.port.store(0, Ordering::Release);
     let _ = app.emit(
         "lcu-status",
         LcuWatcherStatus {
@@ -447,6 +524,12 @@ mod tests {
 
         assert!(is_allowed_lcu_get_path("/lol-lobby/v2/lobby"));
         assert!(is_allowed_lcu_get_path("/lol-match-history/v1/games/12345/timeline"));
+        assert!(is_allowed_lcu_get_path("/lol-match-history/v1/game-timelines/12345"));
+        assert!(!is_allowed_lcu_get_path("/lol-lobby/v2/lobby-extra"));
+        assert!(!is_allowed_lcu_get_path("/lol-match-history/v1/game-timelines/%2e%2e"));
+        assert_eq!(phase_code("InProgress"), PHASE_IN_GAME);
+        assert_eq!(phase_code("GameStart"), PHASE_IN_GAME);
+        assert_eq!(phase_code("Reconnect"), PHASE_IN_GAME);
         assert!(!is_allowed_lcu_get_path("/lol-matchmaking/v1/ready-check/accept"));
         assert!(!is_allowed_lcu_get_path("/lol-lobby/v2/lobby/../champ-select"));
         assert!(!is_allowed_lcu_get_path("https://127.0.0.1:2999/liveclientdata/allgamedata"));
@@ -460,6 +543,30 @@ mod tests {
             Some("EndOfGame")
         );
         assert_eq!(parse_lcu_gameflow_ws_frame(r#"[8,"OtherEvent",{"data":"Lobby"}]"#), None);
+    }
+
+    #[tokio::test]
+    async fn restriction_interrupts_an_active_wait_and_survives_immediate_reopen() {
+        let state = LcuWatcherState::default();
+        state.set_phase(PHASE_SAFE);
+        let epoch = state.restricted_epoch.load(Ordering::Acquire);
+        let mut phase_rx = state.phase_tx.subscribe();
+        let waiter = wait_until_restricted(&mut phase_rx, &state.restricted_epoch, epoch);
+        tokio::pin!(waiter);
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+
+        state.set_phase(PHASE_LOBBY);
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        state.set_phase(PHASE_IN_GAME);
+        state.set_phase(PHASE_SAFE);
+        tokio::time::timeout(Duration::from_secs(1), waiter).await.expect("restriction wakes request");
+
+        state.set_phase(PHASE_UNKNOWN);
+        let epoch = state.restricted_epoch.load(Ordering::Acquire);
+        let rejected = request_lcu_json(
+            1, "synthetic", "/lol-lobby/v2/lobby", state.phase_tx.subscribe(), &state.restricted_epoch, epoch,
+        ).await;
+        assert_eq!(rejected.unwrap_err(), "client_phase_unavailable");
     }
 
     #[test]

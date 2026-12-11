@@ -4,6 +4,7 @@ export type TeamId = 100 | 200;
 
 export interface PlayerStats {
   kills: number;
+  pentakills?: number;
   deaths: number;
   assists: number;
   damageToChampions: number | null;
@@ -37,6 +38,9 @@ export interface PlayerStats {
   challenges: Record<string, number | boolean> | null;
 }
 
+export const ROLE_SOURCES = ['teamPosition', 'individualPosition', 'eog', 'legacyLane', 'unknown'] as const;
+export type RoleSource = (typeof ROLE_SOURCES)[number];
+
 export interface MatchPlayer {
   /** Stable anonymized identity used by the lobby, match, and local KOOK mapping. */
   playerId: string;
@@ -46,6 +50,7 @@ export interface MatchPlayer {
   participantIdKnown?: boolean;
   teamId: TeamId;
   role: Role | null;
+  roleSource?: RoleSource;
   champion: string;
   afk: boolean | null;
   stats: PlayerStats;
@@ -121,6 +126,10 @@ export interface MatchSnapshot {
   premadeVerified?: boolean;
   premadeVerifiedAt?: number;
   anonymized?: boolean;
+  panelOnlyTrusted?: boolean;
+  /** Local anonymized export provenance, stripped on import. */
+  localVerifiedCapture?: boolean;
+  scoringMode?: 'panel-only' | 'full';
   demonstration?: boolean;
   endedAt: string;
   endedAtKnown?: boolean;

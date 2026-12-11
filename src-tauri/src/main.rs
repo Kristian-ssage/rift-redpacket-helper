@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod clipboard;
+mod export;
 mod kook;
 mod lcu;
 
@@ -12,6 +13,7 @@ fn main() {
         .manage(lcu::LcuWatcherState::default())
         .invoke_handler(tauri::generate_handler![
             clipboard::clipboard_write_text,
+            export::save_anonymized_json,
             kook::kook_post_json,
             kook::kook_ws_start,
             kook::kook_ws_stop,

@@ -1,3 +1,4 @@
+import { championLabel } from '../shared';
 import type {
   AppConfig,
   ArbitrationDecision,
@@ -39,6 +40,7 @@ export interface EvaluateMatchInput {
 }
 
 export interface BillingDraft {
+  previewOnly?: true;
   matchId: string;
   won: boolean;
   kind: VerdictKind;
@@ -59,7 +61,7 @@ export interface ResolveArbitrationOptions {
 }
 
 const VERDICT_TITLES: Record<VerdictKind, string> = {
-  peaceful: '全员 Diff · 免单局',
+  peaceful: '太平局 · 0 元免单',
   carry: '带飞局 · 结算判决',
   atonement: '战犯赎罪局',
   offset: '功过相抵局',
@@ -122,7 +124,12 @@ function buildFinalCard(
   } else if (kind === 'fuse') {
     summary = '连跪熔断生效，本局免单；复盘与名场面照常推送，赢下任意一局后自动恢复。';
   } else if (kind === 'peaceful') {
-    summary = '胜局且缺收款或付款任一侧（或全员安全区/免死），按「缺一侧即归零」判定全员 0 元免单。';
+    const ranked = [...scored.scores].sort(compareMvp);
+    const highest = ranked[0];
+    const payers = ranked.filter((p) => p.normalizedScore < 85 && !isImmune(p, config.features));
+    summary = highest && highest.normalizedScore <= 115 && payers.length
+      ? `${payers.map((p) => `${p.champion ? championLabel(p.champion) : p.displayName} ${p.normalizedScore.toFixed(1)} 进${p.normalizedScore < 70 ? '突破口' : '微躺'}线`).join('、')}，全队最高 ${highest.normalizedScore.toFixed(1)} 未越过 115 分收款线。缺收款侧，按「缺一侧即归零」全员 0 元免单。`
+      : '胜局且缺收款或付款任一侧（或全员安全区/免死），按「缺一侧即归零」判定全员 0 元免单。';
   } else if (kind === 'effort') {
     summary = '败局无 <70 分突破口也无终局孤身脱节争议，全员 0 元免单，直接下一把。';
   } else if (kind === 'carry') {
@@ -203,6 +210,7 @@ function buildFinalCard(
     resultKnown: scored.resultKnown,
     scoreBoard: scored.scores,
     evidenceNotice,
+    panelNote: scored.structuralOmissions?.join('。'),
     summary,
     highlights: scored.highlights,
     exemptedPlayer,

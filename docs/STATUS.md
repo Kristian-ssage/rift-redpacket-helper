@@ -16,6 +16,32 @@
 
 ## 交接日志（按时间倒序，最新写在最上面）
 
+### [2026-12-12 04:00] Kristian-ssage / Antigravity — 国服五局实测修复、原生脱敏导出与「今晚有吗」前端彻底重构
+
+- **完成内容**：
+  - **国服只读采集链与 Rust/Tauri 2 权限加固（[`src/lcu/`](../src/lcu/)、[`src-tauri/src/lcu.rs`](../src-tauri/src/lcu.rs)、[`src-tauri/capabilities/default.json`](../src-tauri/capabilities/default.json)）**：
+    - 在 TS 与 Rust 只读 GET 白名单新增 `/lol-match-history/v1/game-timelines/` 并优先请求该路径、回退旧路径及 SGP；多路径发现残缺主时间轴事件（如五杀）与回退帧时自动合并去重，纯残缺时间轴保留事件并阻断计费。
+    - 补齐 Tauri 2.13 主窗口 `main` 显式事件权限（`core:event:allow-listen`、`core:event:allow-unlisten`）；Rust 侧通过 `tokio::sync::watch` + `tokio::select!` 在进入 `InProgress/GameStart/Reconnect` 或断线/停止时即时取消在途 HTTP `.send()` 与 `.json()` Future，守死局中零请求 ACE 红线。
+    - 修复 watcher 首发 `Lobby` 竞态、赛前各阶段复核五人名单（收到空名单/不满 5 人即时撤销核验、离队 `None` 清空开盘名单）、赛后重试退避期间切回大厅保持上一局核验批次，以及 `listRecentMatches` 按 `ourPuuid` 双向唯一匹配胜负。
+  - **分路解析、面板结构性降级与离线复盘解耦（[`src/scoring/`](../src/scoring/)、[`src/billing/rules.ts`](../src/billing/rules.ts)、[`src/ui/runtime/session.ts`](../src/ui/runtime/session.ts)）**：
+    - 泛化独立辅助识别（支持已有 AD 时识别青钢影/潘森/萨勒芬妮等辅助），对旧版接口三人同标打野或 15 投全空分路显式标为「分路待确认」绝不误发公审；所有离线复盘开放「校正分路试算」且严格隔离于正式账单与投票。
+    - 落地「实战可用优先」策略：对原生实时核实局或离线试算，当 10 人共同缺失时间轴或治疗/护盾可选组时按结算面板出分出账并温和注明未含项；任何 10 人核心基础字段缺失、单边治疗/护盾缺失或外部导入件仍 100% 严拦为 0 元。
+    - 历史复盘展示完整 V2 参考裁决与模拟红包（含模拟 MVP 豁免 / 全票通过预览），明确解释「缺收款侧归零」等规则原因，显著标明「离线试算 · 不计入本晚」。
+  - **Windows 原生按局脱敏导出与校准核验（[`src-tauri/src/export.rs`](../src-tauri/src/export.rs)、[`src/ui/runtime/match-files.ts`](../src/ui/runtime/match-files.ts)、[`scripts/calibrate/calibrate.ts`](../scripts/calibrate/calibrate.ts)）**：
+    - 新增零新依赖 Rust 命令 `save_anonymized_json`：校验 JSON、严格清洗文件名防穿越与 Windows 保留字、写入系统「下载/峡谷红包局/」、排他递增防覆盖并逐字节回读校验后返回真实路径；按当前查看局精准绑定快照导出，支持多选与拖拽批量导入（`tauri.conf.json` 已配 `dragDropEnabled: false`）。
+    - 校准 CLI 支持递归扫描、`读取 / 可复盘 / 正式拟合 / 留出` 四项分列统计，以及基于 `verified-captures.json` SHA-256 摘要的本地实盘核验清单（外部自报件无法冒充拟合样本，已核实面板局 CLI 回放与实时金额严格一致）。
+  - **「今晚有吗」零学习成本前端彻底重构（[`src/ui/`](../src/ui/)、[`index.html`](../index.html)、[`src-tauri/tauri.conf.json`](../src-tauri/tauri.conf.json)）**：
+    - 取消阻塞式启动页、三栏开发者控制台、首屏 6 张假演练卡、重复记分榜与开发者术语；改为浅色默认 + 自动/手动深色的单主栏消费级界面，顶部极简三段切换（`当前对局` · `今晚账单` · `规则与连接`），往局与多文件导入收进右侧抽屉，高级与演练默认折叠。
+    - 修复 KOOK 开盘卡与收队总账跨小号/换 Token 重复发卡、绑定 KOOK 后改到账重复相加、非法到账草稿与发送不一致等全部审查问题；窗口 `minWidth` 下调至 `420`，统一苹果级克制动效并完整支持 `prefers-reduced-motion`。
+- **验证结果**：
+  - 单元与回归测试：**147 / 147 全部通过**（含 70/70 核心字段攻防、单边治疗护盾拦截、残缺主时间轴与回退帧五杀合并、开盘/总账防重、改绑到账、双向唯一胜负、SHA-256 校准核验、Tauri 权限与 ACE 静态审计）；
+  - `tsc --noEmit`、`vite build`、`kook:preview` 与 Rust 5 份源码 ACE 禁用词检查全部通过；
+  - 5 局本地私密实测样本回放确认：`读取 5 / 可复盘 5 / 拟合 0 / 留出 0`，第 1/3/5 局逐人分数准确（第 3 局清楚解释最高 114.8 缺收款侧归零，第 5 局参考奖池 ¥4 / 豁免 1 人 ¥2），第 2/4 局不误判公审且支持校正分路试算；
+  - 本机真实浏览器 45 步实测通过：0 控制台报错，1440px / 430px（浅/深）/ 360px 全部 0px 横向溢出。
+- **待 Windows 真机验证项（T07 仍保持 IN_PROGRESS）**：
+  - macOS 本机无 Rust 工具链，Windows 侧拉取最新 `main` 后需执行 `npm ci && npm test && cargo test --manifest-path src-tauri/Cargo.toml --locked && npm run tauri -- build --no-bundle -- --locked`；
+  - 用新版 `.exe` 实测真实国服开黑采集（含 `/game-timelines/` 响应、原生下载目录落盘与事件监听、KOOK 频道回调）。
+
 ### [2026-12-11 18:50] Kristian-ssage / Antigravity — 完成评分系统 V2 公平性、证据门禁、白盒展示与校准改造（分支 `feat/scoring-v2-fairness`）
 - **完成内容**：
   - **融合版 V2 评分与静态英雄子职业模板（[`src/scoring/`](../src/scoring/)）**：保留 PRD 冻结的队内均分 100（总分 500）、`>115 / 85~115 / 70~84 / <70` 四档、四条防扯皮死规则与 3 连跪熔断；改用 72% 局内标准化绝对表现 + 28% 限幅对位修正 + 28% 静态公开英雄子职业专长（辅助拆分硬辅/软辅统一保护总量 `allyProtection`/输出辅，兼容 Data Dragon 数字 ID，严禁赛后挑最高分模板）；消除顺风辅助参团率倒挂与跨类型互扣，胜局启用及格保护、败局保证 `0/12` 真战犯可击穿 `<70`；保留 V1 仅作离线回放对照（正式实时与补录硬锁 V2）。

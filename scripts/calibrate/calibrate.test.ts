@@ -1,8 +1,17 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import sample from '../../src/shared/mock-match.json';
 import type { MatchSnapshot } from '../../src/shared';
-import { auditMatchFixture, calibrateMatches } from './calibrate';
+import { auditMatchFixture, calibrateMatches, loadMatches, loadVerifiedCaptures, snapshotDigest } from './calibrate';
+import { createSyntheticPanelCollector } from '../../fixtures/panel-only-sample';
+import { anonymizeMatchSnapshot } from '../../src/lcu';
+import { AppConfigSchema } from '../../src/shared';
+import { resolveArbitration } from '../../src/billing';
+import { createMatchExport, parseReplayFile } from '../../src/ui/runtime/match-files';
+import { processMatchSnapshot } from '../../src/ui/runtime/session';
 
 function cloneSample(id: string): MatchSnapshot {
   const copy = structuredClone(sample) as MatchSnapshot;
@@ -10,6 +19,10 @@ function cloneSample(id: string): MatchSnapshot {
   for (const p of copy.players) p.playerId = p.playerId.replace('mock-player-', 'fixture-player-');
   copy.premadePlayerIds = copy.premadePlayerIds!.map((id) => id.replace('mock-player-', 'fixture-player-'));
   return copy;
+}
+
+function calibrateSynthetic(samples: MatchSnapshot[], options?: Parameters<typeof calibrateMatches>[1]) {
+  return calibrateMatches(samples, { ...options, allowUnexportedFixtures: true });
 }
 
 test('字段核对器：mock-match 通过完整分路、challenges 与坐标范围检查', () => {
@@ -42,7 +55,7 @@ test('双版回放按时间去重，校准候选改变真实评分并核算盲�
   first.players[0]!.stats.turretDamage = 12000;
   second.players[0]!.stats.turretDamage = 3000;
   third.players[4]!.stats.visionScore = 50;
-  const report = calibrateMatches([third, first, second, third], {
+  const report = calibrateSynthetic([third, first, second, third], {
     feedback: [{ matchId: 'm1', subject: 'fixture-player-03', payers: ['fixture-player-03'] }],
   });
   assert.equal(report.matchCount, 3);
@@ -59,7 +72,7 @@ test('双版回放按时间去重，校准候选改变真实评分并核算盲�
 });
 
 test('演练模式保留双版与门禁报告，样本不参与调参', () => {
-  const report = calibrateMatches([cloneSample('demo')], { demonstration: true });
+  const report = calibrateSynthetic([cloneSample('demo')], { demonstration: true });
   assert.equal(report.roleCalibration, undefined);
   assert.equal(report.changedPlayers, 0);
   assert.equal(report.matchCount, 0);
@@ -82,7 +95,7 @@ test('P1-2 回放横跨午夜和 4 小时边界保留同晚连败，超过 4 小
   late.endedAt = '2026-01-02T08:16:00+08:00';
   const unknownOne = make('unknown-1', '');
   const unknownTwo = make('unknown-2', 'invalid');
-  const report = calibrateMatches([unknownTwo, midnight, late, edge, unknownOne, first]);
+  const report = calibrateSynthetic([unknownTwo, midnight, late, edge, unknownOne, first]);
   assert.deepEqual(report.rows.map((row) => [row.matchId, row.v1.draft.nextConsecutiveLosses]), [
     ['first', 1], ['midnight', 2], ['edge', 3], ['late', 1], ['unknown-1', 1], ['unknown-2', 1],
   ]);
@@ -100,7 +113,7 @@ test('P1-3 演练与不合格样本仅审计或离线演示，排除出拟合、
   const notFive = { ...cloneSample('not-five'), premadePlayerIds: null };
   const short = { ...cloneSample('short'), durationMs: 240000 };
   const samples = [mockId, notFive, afk, real, explicitDemo, aram, short];
-  const report = calibrateMatches(samples, {
+  const report = calibrateSynthetic(samples, {
     feedback: samples.map((sample) => ({ matchId: sample.matchId, subject: null })),
   });
   assert.deepEqual(report.fitMatchIds, [real.matchId]);
@@ -125,8 +138,8 @@ test('P1-4 十二场不同实盘形状只拟合前十场，独立重跑留出局
     }
     return match;
   });
-  const report = calibrateMatches([...matches].reverse());
-  const fitOnly = calibrateMatches(matches.slice(0, 10));
+  const report = calibrateSynthetic([...matches].reverse());
+  const fitOnly = calibrateSynthetic(matches.slice(0, 10));
   assert.deepEqual(report.fitMatchIds, matches.slice(0, 10).map((m) => m.matchId));
   assert.deepEqual(report.roleCalibration, fitOnly.roleCalibration);
   assert.ok(report.changedPlayers > 0);
@@ -135,4 +148,79 @@ test('P1-4 十二场不同实盘形状只拟合前十场，独立重跑留出局
   assert.ok(report.holdout.before.every((s) => s.matches === 2));
   assert.equal(report.positionCoupling.length, 5);
   assert.ok(report.positionCoupling.every((p) => p.fraction === 1 && p.appearances === 12));
+});
+
+test('递归扫描略过反馈 JSON，未核实样本仅参与逐局复盘与覆盖率统计', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'rift-calibration-'));
+  try {
+    const nested = path.join(dir, 'night');
+    await mkdir(nested);
+    const observed = { ...cloneSample('observed'), premadeVerified: false, premadePlayerIds: null, timeline: null };
+    await writeFile(path.join(nested, 'observed.json'), JSON.stringify(observed));
+    await writeFile(path.join(nested, 'observed.feedback.json'), 'ignore');
+    const verifiedSnapshot = anonymizeMatchSnapshot({ ...cloneSample('verified'), origin: 'lcu-history', premadeVerified: true });
+    await writeFile(path.join(dir, 'verified.json'), JSON.stringify(verifiedSnapshot));
+    await writeFile(path.join(dir, 'verified-captures.json'), JSON.stringify({
+      captures: { [verifiedSnapshot.matchId]: { sha256: snapshotDigest(verifiedSnapshot), scoringMode: 'full' } },
+    }));
+    const samples = await loadMatches(dir);
+    const verifiedCaptures = await loadVerifiedCaptures(dir);
+    const report = calibrateMatches(samples, { verifiedCaptures });
+    assert.deepEqual(report.counts, { read: 2, replay: 2, fit: 1, holdout: 0 });
+    assert.equal(report.rows.find((row) => row.matchId === 'observed')?.sample, 'replay');
+    assert.equal(report.replayStats.v2[0]?.matches, 2);
+    assert.equal(report.stats.v2[0]?.matches, 1);
+    assert.equal(report.roleCoverage[0]?.resolved, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('R1/R2 P1-11/P1-12 原生实盘面板凭本地摘要核验复现四元，外部自报字段文件无摘要记录不能进入拟合', async () => {
+  const collector = createSyntheticPanelCollector();
+  await collector.handleGameflowPhase('Lobby');
+  await collector.handleGameflowPhase('InProgress');
+  const collected = await collector.handleGameflowPhase('EndOfGame');
+  const snapshot = collected?.snapshot;
+  assert.ok(snapshot?.panelOnlyTrusted);
+  const config = AppConfigSchema.parse({});
+  const live = processMatchSnapshot({ snapshot, config, consecutiveLossesBefore: 0, nowMs: 0 });
+  assert.ok(live.ok);
+  const liveCard = resolveArbitration(live.draft, { kind: 'useDefault' }, { nowMs: 0 });
+  assert.equal(liveCard.totalPoolYuan, 4);
+
+  const exported = JSON.parse(createMatchExport(snapshot).content) as MatchSnapshot;
+  assert.equal(exported.localVerifiedCapture, true);
+  assert.equal(exported.scoringMode, 'panel-only');
+  assert.equal(exported.panelOnlyTrusted, undefined);
+  const full = anonymizeMatchSnapshot({ ...snapshot, panelOnlyTrusted: undefined });
+  assert.equal(full.scoringMode, 'full');
+
+  // 无独立摘要核验记录时，即使外部文件自报 origin/premadeVerified/localVerifiedCapture 也不能进入拟合
+  assert.equal(calibrateMatches([exported], { config }).counts.fit, 0);
+
+  const verifiedCaptures = new Map([
+    [exported.matchId, { sha256: snapshotDigest(exported), scoringMode: 'panel-only' as const }],
+  ]);
+  const report = calibrateMatches([exported], { config, verifiedCaptures });
+  assert.equal(report.counts.fit, 1);
+  assert.equal(report.rows[0]?.v2.card.totalPoolYuan, liveCard.totalPoolYuan);
+  assert.deepEqual(report.rows[0]?.v2.scored.scores.map((p) => p.normalizedScore), live.scored.scores.map((p) => p.normalizedScore));
+
+  // 篡改内容后摘要不匹配，自动退回观察
+  const tampered = { ...exported, durationMs: exported.durationMs + 1000 };
+  assert.equal(calibrateMatches([tampered], { config, verifiedCaptures }).counts.fit, 0);
+
+  const imported = parseReplayFile({ ...snapshot, localVerifiedCapture: true, scoringMode: 'panel-only' });
+  assert.equal(imported.localVerifiedCapture, undefined);
+  assert.equal(imported.scoringMode, undefined);
+  const reexported = JSON.parse(createMatchExport(imported).content) as MatchSnapshot;
+  assert.equal(reexported.origin, 'json-import');
+  assert.equal(reexported.premadeVerified, false);
+  assert.equal(reexported.premadePlayerIds, null);
+  assert.equal(reexported.localVerifiedCapture, undefined);
+  assert.equal(reexported.scoringMode, undefined);
+  assert.equal(calibrateMatches([reexported], { config, verifiedCaptures }).counts.fit, 0);
+  assert.equal(calibrateMatches([snapshot], { config }).counts.fit, 0);
+  assert.equal(calibrateMatches([{ ...exported, localVerifiedCapture: undefined }], { config, verifiedCaptures }).counts.fit, 0);
 });

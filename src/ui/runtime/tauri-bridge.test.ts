@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { readFile } from 'node:fs/promises';
 import { AppConfigSchema, type MatchPlayerRef } from '../../shared';
 import {
   createNotifier,
@@ -13,6 +14,7 @@ import {
   createTauriClipboard,
   createTauriKookFetch,
   createTauriLcuClient,
+  saveNativeAnonymizedJson,
   startNativeKookGateway,
   startNativeLcuWatcher,
   type TauriTransport,
@@ -187,6 +189,7 @@ test('Tauri 原生 LCU 只读桥接：订阅 gameflow-phase 并在 Lobby 缓存�
         } as T;
       }
       if (cmd === 'lcu_watcher_start') {
+        listeners.get('lcu-gameflow-phase')?.({ payload: 'Lobby' });
         return { connected: true, port: 54321, hint: 'watching' } as T;
       }
       if (cmd === 'lcu_get_json') {
@@ -207,23 +210,18 @@ test('Tauri 原生 LCU 只读桥接：订阅 gameflow-phase 并在 Lobby 缓存�
     },
   };
 
-  let collector: ReturnType<typeof createReadOnlyCollector> | null = null;
+  let collector: ReturnType<typeof createReadOnlyCollector> | undefined;
+  let firstPhase: Promise<unknown> | undefined;
   const watcher = await startNativeLcuWatcher({
     transport,
-    onPhase: (phase) => {
-      void collector?.handleGameflowPhase(phase);
-    },
+    onCredentials: (credentials) => { collector = createReadOnlyCollector({ lcu: createTauriLcuClient(credentials, transport) }); },
+    onPhase: (phase) => { firstPhase = collector?.handleGameflowPhase(phase); },
   });
   assert.equal(watcher.status.connected, true);
   assert.ok(watcher.credentials);
 
-  collector = createReadOnlyCollector({
-    lcu: createTauriLcuClient(watcher.credentials, transport),
-  });
-
-  listeners.get('lcu-gameflow-phase')?.({ payload: 'Lobby' });
-  await new Promise((r) => setTimeout(r, 10));
-  assert.equal(collector.getCachedPremade().length, 5);
+  await firstPhase;
+  assert.equal(collector?.getCachedPremade().length, 5);
   assert.deepEqual(lcuGets, ['/lol-lobby/v2/lobby']);
 
   // 对局中零请求
@@ -255,4 +253,50 @@ test('P0-9 网关启动失败会解绑本代两条订阅，重启只保留新一
   assert.equal(listeners.size, 2);
   await connected.stop();
   assert.equal(listeners.size, 0);
+});
+
+test('原生保存调用携带脱敏文件名与完整 JSON 并返回真实保存路径', async () => {
+  const calls: unknown[] = [];
+  const transport: TauriTransport = {
+    async invoke<T>(cmd: string, args?: Record<string, unknown>) {
+      calls.push([cmd, args]);
+      return 'C:\\Downloads\\峡谷红包局\\rift-example.json' as T;
+    },
+    async listen() { return () => {}; },
+  };
+  const path = await saveNativeAnonymizedJson('rift-example.json', '[1]', transport);
+  assert.match(path, /^C:\\/);
+  assert.deepEqual(calls, [['save_anonymized_json', { filename: 'rift-example.json', content: '[1]' }]]);
+});
+
+test('R1 P0-1 桌面主窗口显式获得四类原生事件需要的订阅和取消订阅权限', async () => {
+  const [config, capability] = await Promise.all([
+    readFile(new URL('../../../src-tauri/tauri.conf.json', import.meta.url), 'utf8').then((raw) => JSON.parse(raw)),
+    readFile(new URL('../../../src-tauri/capabilities/default.json', import.meta.url), 'utf8').then((raw) => JSON.parse(raw)),
+  ]);
+  assert.equal(config.app.windows[0].label, 'main');
+  assert.deepEqual(capability.windows, ['main']);
+  assert.deepEqual(capability.permissions, ['core:event:allow-listen', 'core:event:allow-unlisten']);
+  assert.equal(capability.$schema, undefined);
+  assert.ok(!config.app.security.capabilities || config.app.security.capabilities.includes(capability.identifier));
+
+  const subscribed: string[] = [];
+  const removed: string[] = [];
+  const transport: TauriTransport = {
+    async invoke<T>(cmd: string) {
+      if (cmd === 'lcu_discover') return { status: 'ready', credentials: { port: 123, password: 'synthetic' } } as T;
+      return { connected: true } as T;
+    },
+    async listen(event) {
+      subscribed.push(event);
+      return () => { removed.push(event); };
+    },
+  };
+  const client = await startNativeLcuWatcher({ transport, onPhase() {}, onStatus() {} });
+  const gateway = await startNativeKookGateway({ transport, botToken: 'synthetic', onButtonClick() {}, onStatus() {} });
+  await client.stop();
+  await gateway.stop();
+  const required = ['kook-button-click', 'kook-ws-status', 'lcu-gameflow-phase', 'lcu-status'];
+  assert.deepEqual(subscribed.sort(), required);
+  assert.deepEqual(removed.sort(), required);
 });

@@ -1,8 +1,8 @@
-import type { MatchSnapshot, PlayerStats, TimelineData } from '../shared';
+import { ROLE_SOURCES, type MatchSnapshot, type PlayerStats, type TimelineData } from '../shared';
 import { isDemonstrationSnapshot } from './filter';
 
 const STAT_KEYS = [
-  'kills', 'deaths', 'assists', 'damageToChampions', 'damageTaken', 'turretDamage',
+  'kills', 'deaths', 'assists', 'pentakills', 'damageToChampions', 'damageTaken', 'turretDamage',
   'goldEarned', 'visionScore', 'crowdControlSeconds', 'allyHealing', 'allyShielding',
   'killParticipation', 'epicMonsterParticipation', 'damageSelfMitigated', 'damageDealtToObjectives',
   'wardsPlaced', 'wardsKilled', 'controlWardsBought', 'minionsKilled', 'neutralMinionsKilled',
@@ -72,11 +72,13 @@ export function anonymizeMatchSnapshot(snapshot: MatchSnapshot): MatchSnapshot {
   const { matchId, endedAt, durationMs, mapId, gameMode, queueId, ourTeamId, winningTeamId,
     ourTeamKnown, winningTeamKnown, endedAtKnown, premadeVerified, demonstration, timeline } = snapshot;
   const demo = demonstration || isDemonstrationSnapshot(snapshot);
+  const verified = !demo && !snapshot.anonymized && premadeVerified === true &&
+    (snapshot.origin === 'live-lobby' || snapshot.origin === 'lcu-history');
   const players = [...snapshot.players].sort((a, b) => a.participantId - b.participantId)
-    .map(({ playerId, participantId, participantIdKnown, teamId, role, champion, afk, stats }) => {
+    .map(({ playerId, participantId, participantIdKnown, teamId, role, roleSource, champion, afk, stats }) => {
       const id = anonymousId(playerId);
       return {
-        playerId: id, displayName: `玩家 ${ids.size}`, participantId, participantIdKnown, teamId, role, champion, afk,
+        playerId: id, displayName: `玩家 ${ids.size}`, participantId, participantIdKnown, teamId, role, roleSource: roleSource && ROLE_SOURCES.includes(roleSource) ? roleSource : undefined, champion, afk,
         stats: {
           ...Object.fromEntries(STAT_KEYS.filter((key) => stats[key] !== undefined).map((key) => [key, stats[key]])),
           challenges: exportChallenges(stats.challenges),
@@ -85,10 +87,14 @@ export function anonymizeMatchSnapshot(snapshot: MatchSnapshot): MatchSnapshot {
     });
   return {
     matchId, endedAt, durationMs, mapId, gameMode, queueId, ourTeamId, winningTeamId,
-    ourTeamKnown, winningTeamKnown, endedAtKnown, premadeVerified,
+    ourTeamKnown, winningTeamKnown, endedAtKnown,
+    ...(verified ? {
+      origin: snapshot.origin, premadeVerified: true, localVerifiedCapture: true,
+      scoringMode: snapshot.panelOnlyTrusted === true ? 'panel-only' : 'full',
+    } : { origin: 'json-import', premadeVerified: false }),
     ...(demo ? { demonstration: true } : {}),
     anonymized: true,
     players, timeline: exportTimeline(timeline),
-    premadePlayerIds: snapshot.premadePlayerIds?.map(anonymousId) ?? null,
+    premadePlayerIds: verified ? snapshot.premadePlayerIds?.map(anonymousId) ?? null : null,
   };
 }

@@ -12,6 +12,7 @@ export function verdictToPlainText(card: VerdictCard, options: { mode?: 'replay'
   const header = [
     preview ? `【${preview} · 仅供参考】${card.title}` : `【峡谷红包局 · 最终判决书】${card.title}`,
     `${card.resultKnown === false ? '胜负待核' : card.won ? '胜局' : '败局'} · ${preview ?? '本局唯一最终卡'}${card.algorithmVersion ? ` · ${card.algorithmVersion.toUpperCase()}` : ''}`,
+    ...(card.panelNote ? [card.panelNote] : []),
     ...(card.evidenceNotice ? [`证据不足 · ${truncate(card.evidenceNotice, 480)}`] : []),
     ...(card.scoreBoard?.length ? ['五人评分与依据', ...scoreBoardLines(card.scoreBoard)] : []),
     `核心简评：${card.summary}`,

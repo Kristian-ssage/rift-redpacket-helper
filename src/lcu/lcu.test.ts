@@ -6,6 +6,10 @@ import { test } from 'node:test';
 import sample from '../shared/mock-match.json';
 import type { MatchSnapshot } from '../shared';
 import { scoreMatch } from '../scoring';
+import { createSyntheticPanelCollector, PANEL_GAME_ID } from '../../fixtures/panel-only-sample';
+import { AppConfigSchema } from '../shared';
+import { processMatchSnapshot } from '../ui/runtime/session';
+import { resolveArbitration } from '../billing';
 import {
   assertReadOnlyLcuPath,
   anonymizeMatchSnapshot,
@@ -276,7 +280,8 @@ test('历史对局纯只读拉取：listRecentMatches 倒序返回，collectHist
                   gameMode: 'CLASSIC',
                   mapId: 11,
                   queueId: 430,
-                  participants: [{ stats: { win: true } }],
+                  participantIdentities: [{ participantId: 2, player: { puuid: 'puuid-1' } }],
+                  participants: [{ participantId: 1, stats: { win: false } }, { participantId: 2, stats: { win: true } }],
                 },
               ],
             },
@@ -300,6 +305,7 @@ test('历史对局纯只读拉取：listRecentMatches 倒序返回，collectHist
   assert.equal(list.matches.length, 2);
   assert.equal(list.matches[0]?.gameId, '90008888');
   assert.equal(list.matches[0]?.won, true);
+  assert.equal(list.matches[1]?.won, null);
   assert.equal(list.matches[0]?.durationMs, 1_920_000);
 
   // 未缓存大厅时，默认按非五排拦截
@@ -378,7 +384,12 @@ test('V2 缺 challenges 从时间轴补齐加权史诗参与、统计机会与�
 
 test('桌面与 Windows 探针共用脱敏，JSON 往返校验通过且无额外原始 ID', async () => {
   const match = cloneSample();
-  const privateId = 'real-puuid-for-test';
+  match.matchId = 'synthetic-export';
+  match.origin = 'live-lobby';
+  match.premadeVerified = true;
+  for (const player of match.players) player.playerId = player.playerId.replace('mock-player-', 'synthetic-player-');
+  match.premadePlayerIds = match.premadePlayerIds!.map((id) => id.replace('mock-player-', 'synthetic-player-'));
+  const privateId = 'private-puuid-for-test';
   const original = match.players[0]!;
   match.premadePlayerIds![0] = privateId;
   original.playerId = privateId;
@@ -544,7 +555,7 @@ test('P0-6 缺 participantId 用唯一 PUUID 反查，乱序五杀归上单，�
 test('P0-8 即使单排历史五人恰巧与大厅一致也不标记为已验五排', async () => {
   const raw = { ...makeRawMatch(), queueId: 420 };
   const collector = createReadOnlyCollector({
-    lcu: { getJson: async <T,>(url: string) => (url.includes('/lobby/')
+    lcu: { getJson: async <T,>(url: string) => (url === '/lol-lobby/v2/lobby'
       ? { members: Array.from({ length: 5 }, (_, i) => ({ puuid: `puuid-${i + 1}` })) }
       : url.endsWith('/timeline') ? null : raw) as T },
     timelineMaxRetries: 1,
@@ -601,7 +612,7 @@ test('R2 回归：反向史诗不覆盖四条小龙、冲突显式 ID 判未知�
   const rawPost = { ...makeRawMatch(), gameId: 90007777, gameCreation: 1_760_000_000_000, gameDuration: 1800 };
   const postCollector = createReadOnlyCollector({
     lcu: {
-      getJson: async <T,>(url: string) => (url.includes('/lobby/')
+      getJson: async <T,>(url: string) => (url === '/lol-lobby/v2/lobby'
         ? { members: Array.from({ length: 5 }, (_, i) => ({ puuid: `puuid-${i + 1}` })) }
         : url.endsWith('/timeline') ? null : rawPost) as T,
     },
@@ -618,4 +629,274 @@ test('R2 回归：反向史诗不覆盖四条小龙、冲突显式 ID 判未知�
   demoSnap.matchId = '987654321';
   const exportedDemo = anonymizeMatchSnapshot(demoSnap);
   assert.equal(exportedDemo.demonstration, true);
+});
+
+test('优先读取国服时间轴，无有效帧才回退旧路径与战绩网关', async () => {
+  const currentPath = '/lol-match-history/v1/game-timelines/90001234';
+  const legacyPath = '/lol-match-history/v1/games/90001234/timeline';
+  assert.doesNotThrow(() => assertReadOnlyLcuPath(currentPath));
+  assert.throws(() => assertReadOnlyLcuPath('/lol-match-history/v1/game-timelines/%2e%2e'));
+  for (const newPathWorks of [true, false]) {
+    const reads: string[] = [];
+    const collector = createReadOnlyCollector({
+      lcu: { async getJson<T>(url: string) {
+        reads.push(url);
+        if (url === currentPath) return (newPathWorks ? makeRawTimeline() : { frames: [{ timestamp: -1 }, { timestamp: 0, participantFrames: {}, events: [] }] }) as T;
+        if (url === legacyPath) throw new Error('legacy unavailable');
+        return makeRawMatch() as T;
+      } },
+      sgp: {
+        async getMatchDetail() { return null; },
+        async getMatchTimeline() { reads.push('sgp-timeline'); return makeRawTimeline(); },
+      },
+    });
+    const result = await collector.collectHistoricalMatch('90001234', { ourPuuid: 'puuid-1' });
+    assert.equal(result.timelineDegraded, false);
+    assert.deepEqual(reads.slice(1), newPathWorks ? [currentPath] : [currentPath, legacyPath, 'sgp-timeline']);
+  }
+});
+
+test('三种对局阶段拒绝历史与大厅读取，退避中的重试立即结束', async () => {
+  const reads: string[] = [];
+  let waiting!: () => void;
+  const startedWaiting = new Promise<void>((resolve) => { waiting = resolve; });
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => { release = resolve; });
+  const collector = createReadOnlyCollector({
+    lcu: { async getJson<T>(url: string) {
+      reads.push(url);
+      return (url.endsWith('/games/90001234') ? makeRawMatch() : null) as T;
+    } },
+    wait: () => { waiting(); return wait; },
+  });
+  const ongoing = collector.collectHistoricalMatch('90001234');
+  const rejected = assert.rejects(ongoing, /对局进行中/);
+  await startedWaiting;
+  for (const phase of ['GameStart', 'InProgress', 'Reconnect']) {
+    await collector.handleGameflowPhase(phase);
+    assert.equal(collector.isInGame(), true);
+    await assert.rejects(collector.listRecentMatches(), /对局进行中/);
+    await assert.rejects(collector.collectHistoricalMatch('90001234'), /对局进行中/);
+    await assert.rejects(collector.captureLobbyPremade(), /对局进行中/);
+  }
+  await rejected;
+  await collector.handleGameflowPhase('None');
+  release();
+  assert.equal(reads.length, 3);
+});
+
+test('大厅成员变更和赛前三阶段复核，旧大厅列表不会替代完整的新队伍', async () => {
+  let count = 3;
+  let firstId = 1;
+  let reads = 0;
+  const collector = createReadOnlyCollector({
+    lcu: { async getJson<T>() {
+      reads++;
+      return { members: Array.from({ length: count }, (_, i) => ({ puuid: 'anon-' + (i + firstId) })) } as T;
+    } },
+  });
+  await collector.handleGameflowPhase('Lobby');
+  assert.equal(collector.getCachedPremade().length, 3);
+  count = 5;
+  await collector.handleGameflowPhase('Matchmaking');
+  await collector.handleGameflowPhase('Matchmaking');
+  assert.equal(reads, 2);
+  assert.equal(collector.getCachedPremade().length, 5);
+  await collector.handleGameflowPhase('ReadyCheck');
+  await collector.handleGameflowPhase('ChampSelect');
+  await collector.handleGameflowPhase('Lobby');
+  count = 3;
+  firstId = 6;
+  await collector.handleGameflowPhase('Lobby');
+  assert.deepEqual(collector.getCachedPremade().map((player) => player.playerId), ['anon-6', 'anon-7', 'anon-8']);
+});
+
+test('仅核实的原生赛后结算可标记面板可信，赛后数据仅补同队同身份的空项', async () => {
+  const raw = makeRawMatch({ includeRoles: false });
+  raw.participants![1]!.teamPosition = 'JUNGLE';
+  raw.participants![1]!.stats = { pentakills: 0 };
+  const eog = { gameId: 90001234, teams: [
+    { teamId: 100, players: [
+      { puuid: 'puuid-1', selectedPosition: 'TOP', pentakills: 1 },
+      { puuid: 'puuid-2', selectedPosition: 'MIDDLE', pentakills: 2, leaver: true },
+    ] },
+    { teamId: 200, players: [{ puuid: 'puuid-3', selectedPosition: 'JUNGLE', pentakills: 1, leaver: true }] },
+  ] };
+  const collector = createReadOnlyCollector({
+    nativeLive: true, now: () => raw.gameCreation! - 1000,
+    timelineMaxRetries: 1,
+    lcu: { async getJson<T>(url: string) {
+      if (url.includes('/lobby')) return { members: [1, 2, 3, 4, 5].map((id) => ({ puuid: 'puuid-' + id })) } as T;
+      if (url.includes('current-summoner')) return { puuid: 'puuid-1' } as T;
+      if (url.includes('eog-stats-block')) return eog as T;
+      if (url.endsWith('/games/90001234')) return raw as T;
+      return null as T;
+    } },
+  });
+  await collector.handleGameflowPhase('Lobby');
+  await collector.handleGameflowPhase('InProgress');
+  const result = await collector.handleGameflowPhase('EndOfGame');
+  assert.equal(result?.snapshot?.panelOnlyTrusted, true);
+  const players = result?.snapshot?.players;
+  assert.equal(players?.[0]?.roleSource, 'eog');
+  assert.equal(players?.[0]?.stats.pentakills, 1);
+  assert.equal(players?.[1]?.roleSource, 'teamPosition');
+  assert.equal(players?.[1]?.stats.pentakills, 0);
+  assert.equal(players?.[1]?.afk, false);
+  assert.equal(players?.[2]?.stats.pentakills, undefined);
+  const sanitized = anonymizeMatchSnapshot(result!.snapshot!);
+  assert.equal(sanitized.panelOnlyTrusted, undefined);
+  assert.equal(sanitized.players[0]?.roleSource, 'eog');
+  const history = await collector.collectHistoricalMatch('90001234', { ourPuuid: 'puuid-1' });
+  assert.equal(history.snapshot?.panelOnlyTrusted, undefined);
+});
+
+test('R1 P0-3 只返回事件或残缺帧时保留五杀证据并阻止计费', async () => {
+  const penta = { type: 'CHAMPION_SPECIAL_KILL', timestamp: 800_000, killerId: 1, multiKillLength: 5 };
+  for (const firstPayload of [{ events: [penta] }, { info: { frames: [{ events: [penta] }] } }]) {
+    let attempts = 0;
+    const collector = createSyntheticPanelCollector({
+      timeline: (url) => {
+        if (url.includes('/game-timelines/')) return ++attempts === 1 ? firstPayload : { frames: [{ timestamp: 60_000 }] };
+        return null;
+      },
+    });
+    await collector.handleGameflowPhase('Lobby');
+    await collector.handleGameflowPhase('InProgress');
+    const result = await collector.handleGameflowPhase('EndOfGame');
+    assert.equal(attempts, 3);
+    const snapshot = result?.snapshot;
+    assert.ok(snapshot?.timeline);
+    assert.equal(snapshot.timeline.frames.length, 0);
+    assert.ok(snapshot.timeline.events.some((event) => event.type === 'multiKill' && event.count === 5));
+    const intake = processMatchSnapshot({
+      snapshot, config: AppConfigSchema.parse({}), consecutiveLossesBefore: 0, nowMs: 0,
+    });
+    assert.ok(intake.ok);
+    assert.match(intake.draft.lockedCard?.evidenceNotice ?? '', /时间轴存在，缺少可核对的对局帧/);
+    assert.equal(intake.draft.lockedCard?.totalPoolYuan, 0);
+    assert.equal(intake.scored.scores[0]?.hasImmunity, true);
+  }
+});
+
+test('R2 P0-3 主路径独有五杀且回退路径返回有效帧时，合并保留五杀免死并将奖池降为 2 元', async () => {
+  const pentakillEvent = { type: 'CHAMPION_SPECIAL_KILL', timestamp: 900_000, killerId: 2, multiKillLength: 5 };
+  const homeKills = [3, 3, 9, 8, 2];
+  const enemyKills = [4, 5, 6, 8, 1];
+  const killEvents: Record<string, unknown>[] = [];
+  let ts = 240_000;
+  for (let i = 0; i < 5; i += 1) {
+    for (let k = 0; k < homeKills[i]!; k += 1) {
+      killEvents.push({
+        type: 'CHAMPION_KILL', timestamp: ts, killerId: i + 1, victimId: 6 + ((i + k) % 5),
+        assistingParticipantIds: [], position: { x: 7000, y: 7000 },
+      });
+      ts += 15_000;
+    }
+    for (let k = 0; k < enemyKills[i]!; k += 1) {
+      killEvents.push({
+        type: 'CHAMPION_KILL', timestamp: ts, killerId: 6 + i, victimId: 1 + ((i + k) % 5),
+        assistingParticipantIds: [], position: { x: 7000, y: 7000 },
+      });
+      ts += 15_000;
+    }
+  }
+  const frames = Array.from({ length: 16 }, (_, minute) => ({
+    timestamp: minute * 60_000,
+    participantFrames: Object.fromEntries(Array.from({ length: 10 }, (_, idx) => [
+      String(idx + 1),
+      { participantId: idx + 1, totalGold: 500 + minute * 380, xp: minute * 460, position: { x: 7000, y: 7000 } },
+    ])),
+    events: minute === 15 ? killEvents : [],
+  }));
+  const collector = createSyntheticPanelCollector({
+    timeline(url) {
+      if (url.includes('/game-timelines/')) return { frames: [{ timestamp: 900_000, events: [pentakillEvent] }] };
+      if (url.endsWith('/timeline')) return { frames };
+      return null;
+    },
+  });
+  await collector.handleGameflowPhase('Lobby');
+  await collector.handleGameflowPhase('InProgress');
+  const result = await collector.handleGameflowPhase('EndOfGame');
+  const snapshot = result?.snapshot;
+  assert.ok(snapshot?.timeline);
+  assert.equal(snapshot.timeline.frames.length, 16);
+  assert.ok(snapshot.timeline.events.some((event) => event.type === 'multiKill' && event.participantId === 2 && event.count === 5));
+  const intake = processMatchSnapshot({
+    snapshot, config: AppConfigSchema.parse({}), consecutiveLossesBefore: 0, nowMs: 0,
+  });
+  assert.ok(intake.ok);
+  assert.equal(intake.scored.scores.find((player) => player.role === 'JUNGLE')?.hasImmunity, true);
+  assert.equal(resolveArbitration(intake.draft, { kind: 'useDefault' }, { nowMs: 0 }).totalPoolYuan, 2);
+});
+
+test('R1 P0-4 赛后时间轴退避期间重回大厅，上一局核验批次与四元奖池保持有效', async () => {
+  let reachedRetry!: () => void;
+  let releaseRetry!: () => void;
+  const reached = new Promise<void>((resolve) => { reachedRetry = resolve; });
+  const retry = new Promise<void>((resolve) => { releaseRetry = resolve; });
+  let memberCount = 5;
+  const collector = createSyntheticPanelCollector({
+    lobby: () => ({ members: Array.from({ length: memberCount }, (_, i) => ({ puuid: 'synthetic-' + (i + 1) })) }),
+    wait: () => { reachedRetry(); return retry; },
+  });
+  await collector.handleGameflowPhase('Lobby');
+  await collector.handleGameflowPhase('InProgress');
+  const settling = collector.handleGameflowPhase('EndOfGame');
+  await reached;
+  memberCount = 0;
+  await collector.handleGameflowPhase('Lobby');
+  assert.deepEqual(collector.getCachedPremade(), []);
+  releaseRetry();
+  const result = await settling;
+  assert.equal(result?.snapshot?.matchId, PANEL_GAME_ID);
+  assert.equal(result?.snapshot?.premadeVerified, true);
+  assert.equal(result?.snapshot?.panelOnlyTrusted, true);
+  const intake = processMatchSnapshot({
+    snapshot: result!.snapshot!, config: AppConfigSchema.parse({}), consecutiveLossesBefore: 0, nowMs: 0,
+  });
+  assert.ok(intake.ok);
+  assert.equal(resolveArbitration(intake.draft, { kind: 'useDefault' }, { nowMs: 0 }).totalPoolYuan, 4);
+});
+
+test('R1 P0-5 赛前成功读取空或不足五人的名单即撤销核验，暂时读取错误保留本批已知名单', async () => {
+  for (const count of [0, 4, null]) {
+    let reads = 0;
+    const collector = createSyntheticPanelCollector({
+      lobby: () => {
+        const size = reads++ === 0 ? 5 : count;
+        if (size === null) throw new Error('lobby unavailable');
+        return { members: Array.from({ length: size }, (_, i) => ({ puuid: 'synthetic-' + (i + 1) })) };
+      },
+    });
+    await collector.handleGameflowPhase('Lobby');
+    assert.equal(collector.getCachedPremade().length, 5);
+    await collector.handleGameflowPhase('Matchmaking');
+    assert.equal(collector.getCachedPremade().length, count ?? 5);
+    await collector.handleGameflowPhase('InProgress');
+    const result = await collector.handleGameflowPhase('EndOfGame');
+    assert.equal(result?.snapshot?.premadeVerified, count === null);
+    assert.equal(result?.snapshot?.premadeVerifiedAt !== undefined, count === null);
+  }
+});
+
+test('R1 P1-15 战绩胜负间接身份匹配要求两个方向都唯一', async () => {
+  const entry = (gameId: number, identities: [number, string][]) => ({
+    gameId, gameCreation: gameId,
+    participantIdentities: identities.map(([participantId, puuid]) => ({ participantId, player: { puuid } })),
+    participants: [{ participantId: 2, win: false }, { participantId: 1, win: true }],
+  });
+  const collector = createReadOnlyCollector({
+    lcu: {
+      async getJson<T>(path: string): Promise<T> {
+        return (path.includes('current-summoner') ? { puuid: 'synthetic-self' } : { games: [
+          entry(3, [[1, 'synthetic-self'], [1, 'synthetic-other']]),
+          entry(2, [[1, 'synthetic-self'], [2, 'synthetic-self']]),
+          entry(1, [[1, 'synthetic-self'], [2, 'synthetic-other']]),
+        ] }) as T;
+      },
+    },
+  });
+  assert.deepEqual((await collector.listRecentMatches()).matches.map((match) => match.won), [null, null, true]);
 });

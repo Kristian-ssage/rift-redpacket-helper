@@ -68,8 +68,9 @@ export interface NotifierDeps {
   maxBackoffSeconds?: number;
 }
 export interface Notifier {
-  notifyVerdict(card: VerdictCard): Promise<NotifyResult>;
-  notifyNightLedger(ledger: NightLedger): Promise<NotifyResult>;
+  notifyVerdict(card: VerdictCard, presentation?: { copyToClipboard: boolean; userIdsByPlayerId?: KookUserMap }): Promise<NotifyResult>;
+  notifyNightLedger(ledger: NightLedger, presentation?: { copyToClipboard: boolean }): Promise<NotifyResult>;
+  updateConfig?(config: NotifierConfig): void;
 }
 
 const DEFAULT_MAX_429_RETRIES = 3;
@@ -119,15 +120,16 @@ export function createNotifier(config: NotifierConfig, deps: NotifierDeps = {}):
   const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const max429Retries = deps.max429Retries ?? DEFAULT_MAX_429_RETRIES;
   const maxBackoffSeconds = deps.maxBackoffSeconds ?? DEFAULT_MAX_BACKOFF_SECONDS;
-  const kook: KookConfig | undefined = config.kook;
-  const userMap: KookUserMap = kook?.userIdsByPlayerId ?? {};
+  let currentConfig = config;
+  let kook: KookConfig | undefined = config.kook;
+  let userMap: KookUserMap = kook?.userIdsByPlayerId ?? {};
 
   /** 已送达或送达不明的 key 本实例永不自动重复 POST。 */
   const settled = new Map<string, { state: 'delivered' | 'unknown'; msgId?: string }>();
   const inflight = new Map<string, Promise<NotifyResult>>();
 
-  async function applyClipboard(text: string, fallback: boolean): Promise<ClipboardOutcome> {
-    if (!fallback && !config.copyToClipboard) return { status: 'skipped', text };
+  async function applyClipboard(text: string, fallback: boolean, copyToClipboard: boolean): Promise<ClipboardOutcome> {
+    if (!fallback && !copyToClipboard) return { status: 'skipped', text };
     if (!clipboardImpl.available) return { status: 'unavailable', text };
     try {
       return (await clipboardImpl.copy(text)) ? { status: 'copied', text } : { status: 'failed', text };
@@ -210,7 +212,10 @@ export function createNotifier(config: NotifierConfig, deps: NotifierDeps = {}):
     }
   }
 
-  async function dispatch(kind: 'verdict' | 'night-ledger', id: string, payload: KookCardMessage, text: string): Promise<NotifyResult> {
+  async function dispatch(
+    kind: 'verdict' | 'night-ledger', id: string, payload: KookCardMessage, text: string,
+    copyToClipboard = currentConfig.copyToClipboard,
+  ): Promise<NotifyResult> {
     const key = `${kook?.channelId ?? 'no-channel'}:${kind}:${id}`;
     const finish = async (send: SendOutcome, coalesced = false): Promise<NotifyResult> => {
       const fallback = send.status !== 'delivered' && send.status !== 'already-delivered';
@@ -218,7 +223,7 @@ export function createNotifier(config: NotifierConfig, deps: NotifierDeps = {}):
         key,
         kind,
         send,
-        clipboard: await applyClipboard(text, fallback),
+        clipboard: await applyClipboard(text, fallback, copyToClipboard),
         manualCopyText: text,
         payload,
         coalesced,
@@ -252,11 +257,18 @@ export function createNotifier(config: NotifierConfig, deps: NotifierDeps = {}):
   }
 
   return {
-    notifyVerdict(card) {
-      return dispatch('verdict', card.matchId, buildVerdictCardMessage(card, userMap), verdictToPlainText(card));
+    notifyVerdict(card, presentation) {
+      return dispatch('verdict', card.matchId, buildVerdictCardMessage(card, presentation ? presentation.userIdsByPlayerId ?? {} : userMap),
+        verdictToPlainText(card), presentation?.copyToClipboard);
     },
-    notifyNightLedger(ledger) {
-      return dispatch('night-ledger', ledger.sessionId, buildNightLedgerCardMessage(ledger), nightLedgerToPlainText(ledger));
+    notifyNightLedger(ledger, presentation) {
+      return dispatch('night-ledger', ledger.sessionId, buildNightLedgerCardMessage(ledger),
+        nightLedgerToPlainText(ledger), presentation?.copyToClipboard);
+    },
+    updateConfig(nextConfig) {
+      currentConfig = nextConfig;
+      kook = nextConfig.kook;
+      userMap = kook?.userIdsByPlayerId ?? {};
     },
   };
 }

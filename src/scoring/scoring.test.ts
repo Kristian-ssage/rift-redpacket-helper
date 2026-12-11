@@ -735,3 +735,70 @@ test('R2 P0-4 逆风抢大龙已证实但缺 killerId 时，42 分中单被门�
   assert.equal(res.request, null);
   assert.equal(res.lockedCard?.totalPoolYuan, 0);
 });
+
+test('全空分路识别野辅，赛后手动指定两队剩余分路才解除歧义', () => {
+  const match = completeMatch(false);
+  for (const [i, player] of match.players.entries()) {
+    player.role = null;
+    player.roleSource = 'unknown';
+    const sideIndex = i % 5;
+    player.stats.minionsKilled = [120, 9, 121, 116, 14][sideIndex]!;
+    player.stats.neutralMinionsKilled = sideIndex === 1 ? 99 : 0;
+    player.stats.visionScore = sideIndex === 4 ? 30 : 8;
+  }
+  const defaultScore = scoreMatch(match);
+  assert.deepEqual(defaultScore.scores.filter((p) => p.roleKnown).map((p) => p.role), ['JUNGLE', 'UTILITY']);
+  assert.equal(defaultScore.billingEligibility?.roleConflict, true);
+  const overrides = Object.fromEntries(match.players.flatMap((p, i) =>
+    i % 5 === 1 || i % 5 === 4 ? [] : [[p.playerId, ROLES[i % 5]!]]));
+  const corrected = scoreMatch(match, { roleOverrides: overrides });
+  assert.deepEqual(corrected.scores.map((p) => p.role), ROLES);
+  assert.equal(corrected.billingEligibility?.roleConflict, false);
+  assert.equal(corrected.scores.reduce((sum, p) => sum + Math.round(p.normalizedScore * 10), 0), 5000);
+});
+
+test('三个旧打野标签时保留两个单人路，权威标签和仅两个旧打野的阵容依旧可解析', () => {
+  const match = completeMatch(false);
+  for (const [i, p] of match.players.slice(0, 5).entries()) {
+    p.role = (['JUNGLE', 'JUNGLE', 'TOP', 'BOTTOM', 'JUNGLE'] as const)[i]!;
+    p.roleSource = 'legacyLane';
+    p.stats.minionsKilled = [207, 26, 230, 215, 30][i]!;
+    p.stats.visionScore = [21, 30, 17, 18, 63][i]!;
+    p.stats.neutralMinionsKilled = i === 1 ? 110 : 0;
+  }
+  const uncertain = scoreMatch(match);
+  assert.deepEqual(uncertain.scores.filter((p) => p.roleKnown).map((p) => p.role), ['JUNGLE', 'BOTTOM', 'UTILITY']);
+  assert.equal(bill(match).request, null);
+  const solo = match.players[2]!;
+  solo.roleSource = 'eog';
+  assert.equal(scoreMatch(match).billingEligibility?.roleConflict, false);
+  solo.roleSource = 'legacyLane';
+  solo.role = 'MIDDLE';
+  match.players[4]!.role = 'UTILITY';
+  assert.equal(scoreMatch(match).billingEligibility?.roleConflict, false);
+});
+
+test('完整面板的结构性缺项保持点分，半时间轴、单边缺项和部分治疗继续保留敏感性', () => {
+  const match = completeMatch(false);
+  match.timeline = null;
+  for (const p of match.players) {
+    p.stats.allyHealing = p.stats.allyShielding = p.stats.epicMonsterParticipation = null;
+    p.stats.challenges = null;
+  }
+  const strict = scoreMatch(match);
+  const tolerant = scoreMatch(match, { allowStructuralPanelFallback: true });
+  assert.deepEqual(tolerant.scores.map((p) => p.normalizedScore), strict.scores.map((p) => p.normalizedScore));
+  assert.equal(tolerant.structuralOmissions?.length, 2);
+  assert.equal(tolerant.billingEligibility?.eligible, true);
+  const hasEvidence = (score: ReturnType<typeof scoreMatch>, key: string, evidence: string) =>
+    score.scores.some((p) => p.dimensions?.some((d) => d.key === key && d.evidence === evidence));
+  assert.equal(hasEvidence(tolerant, 'laneGold', 'structural'), true);
+  setStats(match, 'UTILITY', { allyHealing: 3000 }).champion = 'Lulu';
+  setStats(match, 'JUNGLE', { damageDealtToObjectives: null }, 200);
+  match.timeline = { frames: [], events: [] };
+  const partial = scoreMatch(match, { allowStructuralPanelFallback: true });
+  assert.equal(partial.structuralOmissions, undefined);
+  assert.equal(hasEvidence(partial, 'allyProtection-specialty', 'missing'), true);
+  assert.equal(hasEvidence(partial, 'objectiveDamage', 'opponentMissing'), true);
+  assert.equal(partial.billingEligibility?.eligible, false);
+});

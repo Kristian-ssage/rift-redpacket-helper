@@ -19,7 +19,7 @@ export interface ScoreDimension {
   enemyValue: number | null;
   enemyValueIsLowerBound?: boolean;
   unit: string;
-  evidence: 'paired' | 'absolute' | 'missing' | 'opponentMissing' | 'differentBasis';
+  evidence: 'paired' | 'absolute' | 'missing' | 'opponentMissing' | 'differentBasis' | 'structural';
 }
 
 export interface PlayerScore extends MatchPlayerRef {
@@ -46,6 +46,7 @@ export interface MatchHighlight {
 export interface ScoredMatch {
   algorithmVersion?: ScoringVersion;
   resultKnown?: boolean;
+  structuralOmissions?: string[];
   billingEligibility?: { eligible: boolean; roleConflict: boolean; reasons: string[] };
   scores: PlayerScore[];
   highlights: MatchHighlight[];
@@ -72,6 +73,7 @@ export interface VerdictCard {
   resultKnown?: boolean;
   scoreBoard?: PlayerScore[];
   evidenceNotice?: string;
+  panelNote?: string;
   matchId: string;
   kind: VerdictKind;
   won: boolean;

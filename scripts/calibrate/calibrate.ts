@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -117,16 +118,46 @@ export function sortMatches(matches: MatchSnapshot[]): MatchSnapshot[] {
   return [...unique.values()].sort(byTime);
 }
 
-function replay(matches: MatchSnapshot[], version: ScoringVersion, config: AppConfig) {
+export interface VerifiedCaptureRecord {
+  sha256: string;
+  scoringMode?: 'full' | 'panel-only';
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, item]) => item !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+export function snapshotDigest(match: MatchSnapshot): string {
+  return createHash('sha256').update(canonicalJson(match)).digest('hex');
+}
+
+function replay(
+  matches: MatchSnapshot[],
+  version: ScoringVersion,
+  config: AppConfig,
+  observational = false,
+  verifiedCaptures?: ReadonlyMap<string, VerifiedCaptureRecord>,
+) {
   let streak = 0;
   let lastEnd: number | null = null;
   return matches.map((match) => {
     const end = matchEnd(match);
     if (end === null || lastEnd === null || end - lastEnd > SESSION_GAP_MS) streak = 0;
+    const record = verifiedCaptures?.get(match.matchId);
+    const recordValid = record !== undefined && record.sha256 === snapshotDigest(match);
+    const panelOnly = recordValid ? (record.scoringMode ?? match.scoringMode) === 'panel-only' : false;
     const scored = scoreMatch(match, {
       version, roleWeights: config.roleWeights, roleCalibration: config.roleCalibration,
       highlightImmunity: config.features.highlightImmunity, mvpExemption: config.features.mvpExemption,
-      billingConfig: config, consecutiveLossesBefore: streak,
+      billingConfig: config, consecutiveLossesBefore: streak, requireCompleteEvidence: !observational,
+      allowStructuralPanelFallback: observational || panelOnly,
     });
     const draft = evaluateMatch({
       matchId: match.matchId, won: match.winningTeamId === match.ourTeamId,
@@ -267,19 +298,33 @@ function changedScores(before: Replay, after: Replay): number {
 
 export function calibrateMatches(samples: MatchSnapshot[], options: {
   config?: AppConfig; feedback?: BlindFeedback[]; demonstration?: boolean;
+  allowUnexportedFixtures?: boolean;
+  verifiedCaptures?: ReadonlyMap<string, VerifiedCaptureRecord>;
 } = {}) {
   const all = sortMatches(samples);
   const audits = all.map((match) => {
     const validated = validateFiveStackMatch(match);
     const demo = options.demonstration || isDemonstrationSnapshot(match);
+    const record = options.verifiedCaptures?.get(match.matchId);
+    const verifiedManifest = record !== undefined && record.sha256 === snapshotDigest(match);
+    const verifiedCapture = match.premadeVerified === true && match.localVerifiedCapture === true && verifiedManifest;
+    const unexportedFixture = options.allowUnexportedFixtures && !match.anonymized;
+    const fitEligible = match.origin !== 'json-import' && (verifiedCapture || unexportedFixture);
     const excludedReason = demo ? '演练样本，仅供双版演示' :
-      !validated.eligible ? validated.message : undefined;
+      !validated.eligible ? validated.message : fitEligible ? undefined : '离线样本，仅供观测';
     return { ...auditMatchFixture(match), excludedReason, demo };
   });
   const matches = all.filter((_, i) => !audits[i]!.excludedReason);
   const config = options.config ?? AppConfigSchema.parse({});
-  const v1 = replay(matches, 'v1', config);
-  const before = replay(matches, 'v2', config);
+  const canReplay = (match: MatchSnapshot) => {
+    const eligibility = validateFiveStackMatch(match);
+    return eligibility.eligible || (eligibility.reason === 'not_five_stack' &&
+      match.players.some((p) => p.teamId === match.ourTeamId) &&
+      !match.players.some((p) => p.teamId === match.ourTeamId && p.afk === true));
+  };
+  const replayMatches = all.filter(canReplay);
+  const v1 = replay(matches, 'v1', config, false, options.verifiedCaptures);
+  const before = replay(matches, 'v2', config, false, options.verifiedCaptures);
   const candidate = { ...config.roleCalibration } as NonNullable<AppConfig['roleCalibration']>;
   const fit = matches.slice(0, FIT_MATCH_LIMIT);
   for (const stat of roleStats(before.slice(0, FIT_MATCH_LIMIT))) {
@@ -293,8 +338,8 @@ export function calibrateMatches(samples: MatchSnapshot[], options: {
     else delete candidate[stat.role];
   }
   const roleCalibration = Object.keys(candidate).length ? candidate : undefined;
-  const after = replay(matches, 'v2', AppConfigSchema.parse({ ...config, roleCalibration }));
-  const comparison = (matchId: string, v1: Replay, v2: Replay, tuned: Replay, sample: 'fit' | 'holdout' | 'demo') => ({
+  const after = replay(matches, 'v2', AppConfigSchema.parse({ ...config, roleCalibration }), false, options.verifiedCaptures);
+  const comparison = (matchId: string, v1: Replay, v2: Replay, tuned: Replay, sample: 'fit' | 'holdout' | 'demo' | 'replay') => ({
     matchId, v1, v2, tuned, sample, flip: flipReasons(v1, v2), calibrationFlip: flipReasons(v2, tuned),
   });
   const realRows = matches.map((match, i) =>
@@ -303,13 +348,24 @@ export function calibrateMatches(samples: MatchSnapshot[], options: {
   const rows = all.flatMap((match, i) => {
     const real = byId.get(match.matchId);
     if (real) return [real];
-    if (!audits[i]!.demo || !validateFiveStackMatch(match).eligible) return [];
-    const demoV2 = replay([match], 'v2', config)[0]!;
-    return [comparison(match.matchId, replay([match], 'v1', config)[0]!, demoV2, demoV2, 'demo')];
+    if (!canReplay(match)) return [];
+    const preview = replay([match], 'v2', config, true)[0]!;
+    return [comparison(match.matchId, replay([match], 'v1', config, true)[0]!, preview, preview,
+      audits[i]!.demo ? 'demo' : 'replay')];
   });
   const holdoutRows = realRows.slice(FIT_MATCH_LIMIT);
   return {
     matchCount: matches.length, rows, audits, fields: fieldCoverage(matches),
+    counts: { read: samples.length, replay: replayMatches.length, fit: fit.length, holdout: holdoutRows.length },
+    replayFields: fieldCoverage(replayMatches),
+    replayStats: { v1: roleStats(rows.map((row) => row.v1)), v2: roleStats(rows.map((row) => row.v2)) },
+    roleCoverage: ['ours', 'enemy'].map((team) => {
+      const teams = replayMatches.map((match) => match.players.filter((p) => (p.teamId === match.ourTeamId) === (team === 'ours')));
+      const total = teams.length * ROLES.length;
+      return { team,
+        original: fraction(teams.reduce((sum, players) => sum + new Set(players.flatMap((p) => p.role ? [p.role] : [])).size, 0), total),
+        resolved: fraction(teams.reduce((sum, players) => sum + resolveTeamRoles(players).size, 0), total) };
+    }),
     demonstrationFields: fieldCoverage(all.filter((match, i) => audits[i]!.demo && validateFiveStackMatch(match).eligible)),
     stats: { v1: roleStats(v1), v2: roleStats(before), tuned: roleStats(after) },
     fitMatchIds: fit.map((match) => match.matchId),
@@ -333,9 +389,47 @@ async function readJson(target: string): Promise<unknown> {
   return JSON.parse(await readFile(target, 'utf8'));
 }
 
-async function loadMatches(target: string): Promise<MatchSnapshot[]> {
-  const files = target.endsWith('.json') ? [target] : (await readdir(target)).filter((name) =>
-    name.endsWith('.json') && name !== 'blind-feedback.json').sort().map((name) => path.join(target, name));
+const IGNORED_JSON = /(?:\.feedback\.json|[/\\]blind-feedback\.json|[/\\]verified-captures\.json|^blind-feedback\.json$|^verified-captures\.json$)$/i;
+
+async function scanFixtureFiles(target: string): Promise<string[]> {
+  if (target.endsWith('.json')) return IGNORED_JSON.test(target) ? [] : [target];
+  const entries = await readdir(target, { withFileTypes: true });
+  const nested = await Promise.all(entries.map((entry) => {
+    const file = path.join(target, entry.name);
+    if (entry.isDirectory()) return scanFixtureFiles(file);
+    return entry.isFile() && /\.json$/i.test(entry.name) && !IGNORED_JSON.test(entry.name) ? [file] : [];
+  }));
+  return nested.flat().sort();
+}
+
+export async function loadVerifiedCaptures(target: string): Promise<Map<string, VerifiedCaptureRecord>> {
+  const resolved = path.resolve(target);
+  const dir = resolved.endsWith('.json') ? path.dirname(resolved) : resolved;
+  const raw = await readJson(path.join(dir, 'verified-captures.json')).catch((error) => {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  });
+  const records = new Map<string, VerifiedCaptureRecord>();
+  const captures = raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? ((raw as { captures?: Record<string, unknown> }).captures ?? (raw as Record<string, unknown>))
+    : null;
+  if (!captures || typeof captures !== 'object') return records;
+  for (const [matchId, entry] of Object.entries(captures)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const sha256 = (entry as { sha256?: unknown }).sha256;
+    const scoringMode = (entry as { scoringMode?: unknown }).scoringMode;
+    if (typeof sha256 === 'string' && /^[a-f0-9]{64}$/i.test(sha256)) {
+      records.set(matchId, {
+        sha256: sha256.toLowerCase(),
+        ...(scoringMode === 'full' || scoringMode === 'panel-only' ? { scoringMode } : {}),
+      });
+    }
+  }
+  return records;
+}
+
+export async function loadMatches(target: string): Promise<MatchSnapshot[]> {
+  const files = await scanFixtureFiles(path.resolve(target));
   const matches: MatchSnapshot[] = [];
   for (const file of files) {
     const raw = await readJson(file);
@@ -352,10 +446,11 @@ const fixed = (n: number) => n.toFixed(1);
 
 function describeRun(run: Replay): string[] {
   const instructions = (card: VerdictCard) => card.payments.map((p) => `${p.payer.displayName} → ${p.eligibleRecipients
-    .map((r) => r.displayName).join('、')} · ¥${p.amountYuan} / ${p.packetCount} 包`).join('；') || '0 元';
+    .map((r) => card.scoreBoard?.find((score) => score.playerId === r.playerId)?.champion ?? '队友').join('、')} · ¥${p.amountYuan} / ${p.packetCount} 包`).join('；') || '0 元';
   return [
     `${run.card.title} · 门禁 ${run.scored.billingEligibility ? (run.scored.billingEligibility.eligible ? '通过' : '拦截') : 'V1 无'}${run.card.evidenceNotice ? `（${run.card.evidenceNotice}）` : ''}`,
-    run.scored.scores.map((p) => `${p.roleKnown === false ? '?' : p.role} ${p.displayName} ${fixed(p.normalizedScore)}`).join(' | '),
+    run.scored.scores.map((p) => `${p.roleKnown === false ? '?' : p.role} ${p.champion ?? '选手'} ${fixed(p.normalizedScore)}`).join(' | '),
+    ...(run.card.panelNote ? [run.card.panelNote] : []),
     `默认 ¥${run.card.totalPoolYuan} · ${instructions(run.card)}${run.approved ? ` | 全票通过 ¥${run.approved.totalPoolYuan} · ${instructions(run.approved)}` : ''}`,
   ];
 }
@@ -394,13 +489,20 @@ async function main() {
       ['recipients', 'payers'].every((key) => entry[key] === undefined ||
         (Array.isArray(entry[key]) && entry[key].every((id: unknown) => typeof id === 'string'))) &&
       (entry.subject == null || typeof entry.subject === 'string'))) throw new Error('盲填反馈 JSON 格式无效');
-  const report = calibrateMatches(matches, { config, feedback, demonstration });
-  console.log(`峡谷红包局 · V1 vs V2 · ${report.matchCount} 场合格实盘 · ${demonstration ? '默认演练样本' : `回放 ${target ?? privateDir}`}`);
+  const verifiedCaptures = demonstration ? new Map<string, VerifiedCaptureRecord>()
+    : await loadVerifiedCaptures(target ?? privateDir);
+  const report = calibrateMatches(matches, { config, feedback, demonstration, verifiedCaptures });
+  console.log(`峡谷红包局 · V1 vs V2 · 扫描路径 ${path.resolve(target ?? privateDir)}${demonstration ? '（演练）' : ''}`);
+  const { counts } = report;
+  console.log(`读取样本数 ${counts.read} / 可复盘数 ${counts.replay} / 合格正式五排拟合数 ${counts.fit} / 留出数 ${counts.holdout}`);
+  for (const item of report.roleCoverage) {
+    console.log(`分路覆盖 ${item.team === 'ours' ? '我方' : '敌方'} · 原始 ${pct(item.original)} / 解析后 ${pct(item.resolved)}`);
+  }
   for (const audit of report.audits.filter((a) => a.excludedReason)) {
     console.log(`  排除 ${audit.matchId} · ${audit.excludedReason}${audit.warnings.length ? ` · ${audit.warnings.join('；')}` : ''}`);
   }
   for (const row of report.rows) {
-    console.log(`\n${row.matchId} · ${row.sample === 'fit' ? '拟合样本' : row.sample === 'holdout' ? '留出样本' : '演练'}`);
+    console.log(`\n${row.matchId} · ${row.sample === 'fit' ? '拟合样本' : row.sample === 'holdout' ? '留出样本' : row.sample === 'demo' ? '演练' : '离线观察'}`);
     for (const [tag, run] of [['V1', row.v1], ['V2', row.v2]] as const) {
       console.log(`  ${tag} ${describeRun(run).join('\n     ')}`);
     }
@@ -414,18 +516,13 @@ async function main() {
     });
     console.log(`  校准回放 ${changes.join(' | ') || '分数不变'} · ${row.calibrationFlip.join('；') || '账单不变'}`);
   }
-  console.log(`\n字段覆盖（我方 / 敌方 / 同路双边） · ${report.matchCount ? '合格实盘' :
-    report.rows.length ? '仅演练审计' : '无可用样本'}`);
-  if (report.rows.length) {
-    for (const f of report.matchCount ? report.fields : report.demonstrationFields) {
-      console.log(`  ${f.field.padEnd(25)} ${pct(f.ours)} / ${pct(f.enemy)} / ${pct(f.paired)}`);
-    }
+  console.log('\n字段覆盖（我方 / 敌方 / 同路双边） · 全部可复盘样本');
+  for (const f of report.replayFields) {
+    console.log(`  ${f.field.padEnd(25)} ${pct(f.ours)} / ${pct(f.enemy)} / ${pct(f.paired)}`);
   }
-  console.log(`\n分路统计（样本 / 均分 / 标准差 / >115 / <85 / <70）${report.matchCount ? '' : ' · 无合格实盘'}`);
-  if (report.matchCount) {
-    for (const [version, stats] of Object.entries(report.stats)) {
-      for (const s of stats) console.log(`  ${version.padEnd(5)} ${s.role.padEnd(7)} ${s.matches} / ${fixed(s.meanScore)} / ${fixed(s.stdDev)} / ${pct(s.above115)} / ${pct(s.below85)} / ${pct(s.below70)}`);
-    }
+  console.log('\n分路统计（样本 / 均分 / 标准差 / >115 / 85–115 / 70–<85 / <70） · 全部可复盘样本');
+  for (const [version, stats] of Object.entries(report.replayStats)) {
+    for (const s of stats) console.log(`  ${version.padEnd(5)} ${s.role.padEnd(7)} ${s.matches} / ${fixed(s.meanScore)} / ${fixed(s.stdDev)} / ${pct(s.above115)} / ${pct(s.matches ? 1 - s.above115 - s.below85 : 0)} / ${pct(s.below85 - s.below70)} / ${pct(s.below70)}`);
   }
   console.log(`\n候选 roleCalibration ${JSON.stringify(report.roleCalibration ?? {})} · 同批重跑 ${report.changedPlayers} 人次改分`);
   console.log(`参与拟合 ${report.fitMatchIds.length} 场 · 留出 ${report.holdout.matchIds.length} 场`);

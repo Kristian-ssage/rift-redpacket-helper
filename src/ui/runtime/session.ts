@@ -10,6 +10,7 @@ import type {
   MatchSnapshot,
   NightLedger,
   ScoredMatch,
+  Role,
   VerdictCard,
 } from '../../shared';
 import { isDemonstrationSnapshot, validateFiveStackMatch, type MatchEligibility } from '../../lcu';
@@ -31,6 +32,7 @@ import {
   type FetchLike,
   type Notifier,
   type OpeningClaimSession,
+  type OpeningSyncResult,
   type VotingSession,
 } from '../../notifier';
 import {
@@ -42,6 +44,7 @@ import {
 export interface ActiveRound {
   index: number;
   endedAtMs?: number;
+  snapshot?: MatchSnapshot;
   label: string;
   source: 'snapshot' | 'scenario' | 'replay';
   lockedConfig: AppConfig;
@@ -59,6 +62,7 @@ export interface LockedRoundRecord {
   card: VerdictCard;
   scored: ScoredMatch;
   endedAtMs?: number;
+  snapshot?: MatchSnapshot;
 }
 
 const HISTORY_GRACE_MS = 5 * 60_000;
@@ -89,13 +93,14 @@ export function canSupplementLiveMatch(snapshot: MatchSnapshot, session: Supplem
 
 export function asJsonReplay(snapshot: MatchSnapshot): MatchSnapshot {
   return {
-    ...snapshot, origin: 'json-import', premadeVerifiedAt: undefined,
+    ...snapshot, origin: 'json-import', premadeVerified: false, premadePlayerIds: null,
+    premadeVerifiedAt: undefined, panelOnlyTrusted: undefined, localVerifiedCapture: undefined, scoringMode: undefined,
     players: snapshot.players.map((p) => ({ ...p, displayName: playerDisplayName(p.displayName) })),
   };
 }
 
 export type SnapshotIntakeResult =
-  | { ok: true; draft: BillingDraft; scored: ScoredMatch; eligibility: MatchEligibility }
+  | { ok: true; draft: BillingDraft; replayDraft?: BillingDraft; scored: ScoredMatch; eligibility: MatchEligibility }
   | { ok: false; eligibility: MatchEligibility };
 
 /**
@@ -108,10 +113,11 @@ export function processMatchSnapshot(params: {
   nowMs?: number;
   mode?: 'live' | 'replay';
   supplementSession?: SupplementSession;
+  roleOverrides?: Partial<Record<string, Role>>;
 }): SnapshotIntakeResult {
   const { snapshot, config, consecutiveLossesBefore, nowMs = Date.now() } = params;
   const replay = params.mode === 'replay';
-  if (!replay && (snapshot.origin === 'json-import' || snapshot.anonymized ||
+  if (!replay && (Object.keys(params.roleOverrides ?? {}).length > 0 || snapshot.origin === 'json-import' || snapshot.anonymized ||
       (snapshot.origin === 'lcu-history' && (!params.supplementSession ||
         !canSupplementLiveMatch(snapshot, params.supplementSession))))) {
     return { ok: false, eligibility: {
@@ -134,15 +140,10 @@ export function processMatchSnapshot(params: {
     mvpExemption: config.features.mvpExemption,
     roleWeights: config.roleWeights,
     highlightImmunity: config.features.highlightImmunity,
+    requireCompleteEvidence: !replay,
+    allowStructuralPanelFallback: replay || (snapshot.origin === 'live-lobby' && snapshot.panelOnlyTrusted === true && snapshot.premadeVerified === true),
+    roleOverrides: replay ? params.roleOverrides : undefined,
   });
-
-  if (unverifiedReplay) {
-    scored.billingEligibility = {
-      eligible: false,
-      roleConflict: scored.billingEligibility?.roleConflict ?? ourPlayers.length !== 5,
-      reasons: ['未核实完整同队五排名单', ...(scored.billingEligibility?.reasons ?? [])],
-    };
-  }
 
   const draft = evaluateMatch({
     matchId: snapshot.matchId,
@@ -153,12 +154,13 @@ export function processMatchSnapshot(params: {
     nowMs,
   });
 
-  if (params.mode === 'replay') {
+  if (replay) {
     const preview = resolveArbitration(draft, { kind: 'useDefault' }, { nowMs });
-    draft.lockedCard = { ...preview, title: `复盘预览 · ${preview.title}` };
-    draft.request = null;
-    draft.deadlineMs = null;
-    draft.nextConsecutiveLosses = consecutiveLossesBefore;
+    return {
+      ok: true, scored, eligibility, replayDraft: { ...draft, previewOnly: true },
+      draft: { ...draft, previewOnly: true, lockedCard: { ...preview, title: `复盘预览 · ${preview.title}` },
+        request: null, deadlineMs: null, nextConsecutiveLosses: consecutiveLossesBefore },
+    };
   }
   return { ok: true, draft, scored, eligibility };
 }
@@ -218,6 +220,21 @@ export function createRuntimeNotifier(
   });
 }
 
+export function createSessionNotifiers(sessionId: string, deps?: Parameters<typeof createRuntimeNotifier>[1]) {
+  const connections = new Map<string, Notifier>();
+  return (config: AppConfig): Notifier => {
+    const key = JSON.stringify([sessionId, config.kook?.channelId ?? '']);
+    const existing = connections.get(key);
+    if (existing) {
+      existing.updateConfig?.(config);
+      return existing;
+    }
+    const notifier = createRuntimeNotifier(config, deps);
+    connections.set(key, notifier);
+    return notifier;
+  };
+}
+
 export function createRuntimeOpeningSession(params: {
   sessionId: string;
   config: AppConfig;
@@ -238,6 +255,46 @@ export function createRuntimeOpeningSession(params: {
   );
 }
 
+export function createSessionOpeningCards(sessionId: string, fetch?: FetchLike) {
+  const entries = new Map<string, {
+    session: OpeningClaimSession;
+    pending?: Promise<OpeningSyncResult>;
+    send: () => Promise<OpeningSyncResult>;
+  }>();
+
+  return (config: AppConfig, players: MatchPlayerRef[]) => {
+    const { kook } = config;
+    const playerIds = players.map(({ playerId }) => playerId).sort();
+    if (!kook || playerIds.length !== 5 || new Set(playerIds).size !== 5) return null;
+    const key = JSON.stringify([sessionId, kook.channelId]);
+    const existing = entries.get(key);
+    if (existing) {
+      if (!existing.pending) {
+        existing.session.updateSettings(config.amounts, kook.userIdsByPlayerId, { players, botToken: kook.botToken });
+      }
+      return existing;
+    }
+    const session = createRuntimeOpeningSession({ sessionId, config, players, fetch });
+    if (!session) return null;
+    const entry = {
+      session,
+      pending: undefined as Promise<OpeningSyncResult> | undefined,
+      send(): Promise<OpeningSyncResult> {
+        if (entry.pending) return entry.pending;
+        const state = session.getState();
+        if (state.publish === 'unknown') {
+          return Promise.resolve({ status: 'unknown', reason: 'already_unknown_no_repeat', state });
+        }
+        entry.pending = (state.publish === 'delivered' ? session.syncCard() : session.start())
+          .finally(() => { entry.pending = undefined; });
+        return entry.pending;
+      },
+    };
+    entries.set(key, entry);
+    return entry;
+  };
+}
+
 export function createRuntimeVotingSession(params: {
   draft: BillingDraft;
   config: AppConfig;
@@ -245,7 +302,7 @@ export function createRuntimeVotingSession(params: {
   nowMs: number;
   fetch?: FetchLike;
 }): VotingSession | null {
-  if (!params.config.kook || !params.draft.request || params.draft.lockedCard ||
+  if (params.draft.previewOnly || !params.config.kook || !params.draft.request || params.draft.lockedCard ||
       params.draft.deadlineMs === null) return null;
   return createVotingSession(
     {
@@ -265,8 +322,8 @@ export function createRuntimeVotingSession(params: {
 }
 
 export function recordableRound(round: ActiveRound | null): LockedRoundRecord | null {
-  return round?.card && round.source === 'snapshot'
-    ? { index: round.index, card: round.card, scored: round.scored, endedAtMs: round.endedAtMs } : null;
+  return round?.card && round.source === 'snapshot' && !round.draft.previewOnly
+    ? { index: round.index, card: round.card, scored: round.scored, endedAtMs: round.endedAtMs, snapshot: round.snapshot } : null;
 }
 
 export function hostCanDecide(session: VotingSession | null): boolean {
@@ -333,6 +390,25 @@ export function finalizeActiveRound(
   return { ...prev, card, deadlineMs: null, secondsLeft: 0, note };
 }
 
+function ledgerIdentities(players: MatchPlayerRef[], userIdsByPlayerId?: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(players.flatMap(({ playerId }) => {
+    const kookId = userIdsByPlayerId?.[playerId];
+    return kookId && /^\d+$/.test(kookId) ? [[playerId, kookId]] : [];
+  }));
+}
+
+export function updateReceiptForIdentity(
+  receipts: Record<string, number | null>, targetId: string, fen: number | null,
+  players: MatchPlayerRef[], userIdsByPlayerId?: Record<string, string>,
+): Record<string, number | null> {
+  const identityByPlayerId = ledgerIdentities(players, userIdsByPlayerId);
+  const targetIdentity = identityByPlayerId[targetId] ?? targetId;
+  const next = Object.fromEntries(Object.entries(receipts)
+    .filter(([id]) => (identityByPlayerId[id] ?? id) !== targetIdentity));
+  next[targetId] = fen;
+  return next;
+}
+
 export function buildSessionNightLedger(params: {
   sessionId: string;
   players: MatchPlayerRef[];
@@ -342,18 +418,11 @@ export function buildSessionNightLedger(params: {
 }): NightLedger {
   const { sessionId, players, rounds, receiptsFenByPlayerId, userIdsByPlayerId } = params;
   // 若配置了有效数字 KOOK ID，同一 KOOK 用户下的大号/小号自动归并，否则按原 playerId 汇总
-  const identityByPlayerId: Record<string, string> = {};
+  const identityByPlayerId = ledgerIdentities(players, userIdsByPlayerId);
   const displayNameByIdentity: Record<string, string> = {};
-  if (userIdsByPlayerId) {
-    for (const player of players) {
-      const kookId = userIdsByPlayerId[player.playerId];
-      if (kookId && /^\d+$/.test(kookId)) {
-        identityByPlayerId[player.playerId] = kookId;
-        if (!displayNameByIdentity[kookId]) {
-          displayNameByIdentity[kookId] = player.displayName;
-        }
-      }
-    }
+  for (const player of players) {
+    const kookId = identityByPlayerId[player.playerId];
+    if (kookId) displayNameByIdentity[kookId] ??= player.displayName;
   }
   return summarizeNightLedger({
     sessionId,
