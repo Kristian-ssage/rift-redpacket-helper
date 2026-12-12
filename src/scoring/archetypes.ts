@@ -50,7 +50,7 @@ export const HERO_ARCHETYPES: Record<Role, Partial<Record<Archetype, readonly st
 
 // Riot Data Dragon 16.24.1 champion key/name pairs for numeric LCU v4 snapshots.
 // https://ddragon.leagueoflegends.com/cdn/16.24.1/data/en_US/champion.json
-const CHAMPION_IDS: Record<number, string> = {
+export const CHAMPION_IDS: Record<number, string> = {
   1: "Annie", 2: "Olaf", 3: "Galio", 4: "Twisted Fate",
   5: "Xin Zhao", 6: "Urgot", 7: "LeBlanc", 8: "Vladimir",
   9: "Fiddlesticks", 10: "Kayle", 11: "Master Yi", 12: "Alistar",

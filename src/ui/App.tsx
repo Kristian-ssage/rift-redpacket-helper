@@ -5,7 +5,8 @@ import { scoringExample } from './mock/example';
 import { evaluateMatch, resolveArbitration } from '../billing';
 import { createReadOnlyCollector, type GameflowPhase, type ReadOnlyMatchCollector, type RecentMatchSummary } from '../lcu';
 import type { OpeningClaimSession, VotingSession, VotingState } from '../notifier';
-import type { AppConfig, MatchPlayerRef, MatchSnapshot, NightAmounts, Role, ArbitrationDecision } from '../shared';
+import type { AppConfig, MatchPlayerRef, MatchSnapshot, NightAmounts, Role, ArbitrationDecision, PlayAdjustment } from '../shared';
+import { PlayReview } from './components/PlayReview';
 import { AmountBar, NightSettings, loadPreferences, savePreferences, type KookPreferences } from './components/NightSettings';
 import { NightBill } from './components/NightBill';
 import { ArbitrationCard, formatArbitrationClock, ScoreBoard, SimulationControls, VerdictSummary } from './components/RoundView';
@@ -29,6 +30,20 @@ const NAV = [
 type Tab = (typeof NAV)[number]['id'];
 type Selection = { kind: 'current' } | { kind: 'locked'; index: number } | { kind: 'replay' | 'scenario'; id: string };
 const EXAMPLE = scoringExample();
+type Reviews = ReadonlyMap<string, PlayAdjustment>;
+interface LiveReview {
+  snapshot: MatchSnapshot;
+  config: AppConfig;
+  label: string;
+  consecutiveLossesBefore: number;
+  reviews: Reviews;
+}
+function updateReviews(previous: Reviews | undefined, playerId: string, value: PlayAdjustment | null): Reviews {
+  const next = new Map(previous);
+  if (value) next.set(playerId, value);
+  else next.delete(playerId);
+  return next;
+}
 const CURRENT: Selection = { kind: 'current' };
 const DEFAULT_DECISION: ArbitrationDecision = { kind: 'useDefault' };
 const IN_GAME = ['InProgress', 'GameStart', 'Reconnect'];
@@ -39,6 +54,11 @@ const shortTime = (value: number) => value > 0
 export function App() {
   const nativeMode = isTauriRuntime();
   const [preferences] = useState(loadPreferences);
+  const [reviewFirst, setReviewFirst] = useState(preferences.reviewFirst);
+  const [review, setReview] = useState<LiveReview | null>(null);
+  const [waitingForReview, setWaitingForReview] = useState(false);
+  const reviewingId = useRef<string | null>(null);
+  const [trialReviews, setTrialReviews] = useState(new Map<MatchSnapshot, Reviews>());
   const [theme, setTheme] = useState(preferences.theme);
   const [systemDark, setSystemDark] = useState(() => window.matchMedia('(prefers-color-scheme: dark)').matches);
   const [config, setConfig] = useState<AppConfig>(preferences.config);
@@ -131,7 +151,7 @@ export function App() {
     media.addEventListener('change', sync);
     return () => media.removeEventListener('change', sync);
   }, []);
-  useEffect(() => savePreferences(theme, config, kookPrefs), [theme, config, kookPrefs]);
+  useEffect(() => savePreferences(theme, config, kookPrefs, reviewFirst), [theme, config, kookPrefs, reviewFirst]);
   useEffect(() => {
     if (!nativeMode) return;
     let current = true;
@@ -407,13 +427,20 @@ export function App() {
     setArmed(true);
   };
 
-  function acceptLive(snapshot: MatchSnapshot, label: string) {
+  function acceptLive(snapshot: MatchSnapshot, label: string, confirmed?: LiveReview) {
     const current = currentRoundRef.current;
     if (!sessionStartedAt.current || isRoundArbitrating(current)) return;
     if (launchedIds.current.has(snapshot.matchId)) return;
-    const result = processMatchSnapshot({
-      snapshot, config, mode: 'live',
+    if (reviewingId.current !== (confirmed?.snapshot.matchId ?? null)) {
+      if (reviewingId.current !== snapshot.matchId) setIntakeError('请先确认上一局评分，再从最近战绩核对本局。');
+      return;
+    }
+    const session = confirmed ?? {
+      snapshot, config, label, reviews: new Map<string, PlayAdjustment>(),
       consecutiveLossesBefore: current?.draft.nextConsecutiveLosses ?? consecutiveLosses,
+    };
+    const result = processMatchSnapshot({
+      ...session, mode: 'live',
       supplementSession: snapshot.origin === 'lcu-history' ? supplementContext() : undefined,
     });
     if (!result.ok) {
@@ -421,10 +448,18 @@ export function App() {
       return;
     }
     setIntakeError('');
+    if (!confirmed && nativeMode && reviewFirst) {
+      reviewingId.current = snapshot.matchId;
+      setReview(session);
+      selectRound(CURRENT);
+      return;
+    }
+    reviewingId.current = null;
+    setReview(null);
     const participants = snapshot.players.filter((p) => p.teamId === snapshot.ourTeamId);
     if (!phaseIsPreMatch(phaseRef.current ?? '')) setPlayers(participants);
     launchRoundFromDraft({
-      label, snapshot, participants, lockedConfig: config, scored: result.scored, draft: result.draft,
+      label, snapshot, participants, lockedConfig: session.config, scored: result.scored, draft: result.draft,
       endedAtMs: snapshot.endedAtKnown === false ? undefined : Date.parse(snapshot.endedAt),
     });
   }
@@ -609,7 +644,7 @@ export function App() {
   }
 
   function resetTonight() {
-    if (isRoundArbitrating(currentRoundRef.current)) return;
+    if (reviewingId.current !== null || isRoundArbitrating(currentRoundRef.current)) return;
     nightEpoch.current++;
     setSessionId('night-' + Date.now());
     setRound(null);
@@ -636,6 +671,7 @@ export function App() {
   }
 
   function applySettings(next: AppConfig) {
+    if (reviewingId.current !== null) return false;
     return applyRoundSettings(currentRoundRef.current, next, setConfig);
   }
   function applyAmounts(amounts: NightAmounts) {
@@ -675,8 +711,14 @@ export function App() {
     }
   }
 
-  const pending = isRoundArbitrating(round);
-  const currentPending = pending && selection.kind === 'current';
+  const arbitrating = isRoundArbitrating(round);
+  const pending = arbitrating || review !== null;
+  const currentPending = arbitrating && selection.kind === 'current';
+  const activeReview = selection.kind === 'current' ? review : null;
+  const reviewResult = useMemo(() => activeReview && processMatchSnapshot({
+    ...activeReview, mode: 'live', nowMs: 0,
+    supplementSession: activeReview.snapshot.origin === 'lcu-history' ? supplementContext() : undefined,
+  }), [activeReview]);
   const selectedRecord = selection.kind === 'locked' ? rounds.find((r) => r.index === selection.index) : undefined;
   const replay = selection.kind === 'replay' ? replays.find((entry) => entry.snapshot.matchId === selection.id) : undefined;
   const roleOverrides = replay ? overrides[replay.snapshot.matchId] : undefined;
@@ -685,8 +727,9 @@ export function App() {
     ...entry, result: processMatchSnapshot({
       snapshot: entry.snapshot, config: { ...config, scoringVersion: 'v2' }, mode: 'replay', consecutiveLossesBefore: 0, nowMs: 0,
       roleOverrides: overrides[entry.snapshot.matchId],
+      reviews: trialReviews.get(entry.snapshot),
     }),
-  })), [replays, config, overrides]);
+  })), [replays, config, overrides, trialReviews]);
   const previewResult = replay && previews.find((entry) => entry.snapshot.matchId === replay.snapshot.matchId)?.result;
   const oldPreview = useMemo(() => replay && config.scoringVersion === 'v1' ? processMatchSnapshot({
     snapshot: replay.snapshot, config, mode: 'replay', consecutiveLossesBefore: 0,
@@ -694,7 +737,8 @@ export function App() {
   const isExample = selection.kind === 'scenario' && selection.id === 'panel-example';
   const exampleResult = useMemo(() => isExample ? processMatchSnapshot({
     snapshot: EXAMPLE, mode: 'replay', config: { ...config, scoringVersion: 'v2' }, consecutiveLossesBefore: 0, nowMs: 0,
-  }) : null, [isExample, config]);
+    reviews: trialReviews.get(EXAMPLE),
+  }) : null, [isExample, config, trialReviews]);
   const scenario = !isExample && selection.kind === 'scenario' ? effectiveScenario(findScenario(selection.id), config.features) : null;
   const scenarioDraft = scenario && evaluateMatch({
     matchId: 'example-' + scenario.id, config, scored: buildScoredMatch(scenario, config.features),
@@ -703,13 +747,24 @@ export function App() {
   const previewDraft = scenarioDraft || (exampleResult?.ok && exampleResult.replayDraft) || (previewResult && previewResult.ok ? previewResult.replayDraft : undefined);
   const previewKey = previewDraft?.matchId ?? '';
   const decision = simulation?.key === previewKey ? simulation.decision : DEFAULT_DECISION;
-  const card = previewDraft ? resolveArbitration(previewDraft, decision, { nowMs: 0 }) :
+  const card = activeReview ? null : previewDraft ? resolveArbitration(previewDraft, decision, { nowMs: 0 }) :
     selectedRecord?.card ?? (selection.kind === 'current' ? round?.card : null);
-  const scored = previewDraft?.scored ?? selectedRecord?.scored ?? (selection.kind === 'current' ? round?.scored : undefined);
-  const snapshot = isExample ? EXAMPLE : replay?.snapshot ?? selectedRecord?.snapshot ?? (selection.kind === 'current' ? round?.snapshot : undefined);
+  const scored = reviewResult ? (reviewResult.ok ? reviewResult.scored : undefined)
+    : previewDraft?.scored ?? selectedRecord?.scored ?? (selection.kind === 'current' ? round?.scored : undefined);
+  const snapshot = activeReview?.snapshot ?? (isExample ? EXAMPLE : replay?.snapshot ?? selectedRecord?.snapshot ?? (selection.kind === 'current' ? round?.snapshot : undefined));
+  function changeReview(playerId: string, value: PlayAdjustment | null) {
+    if (!snapshot) return;
+    if (activeReview) {
+      setReview(previous => previous?.snapshot === snapshot
+        ? { ...previous, reviews: updateReviews(previous.reviews, playerId, value) } : previous);
+    } else if (replay || isExample) {
+      setTrialReviews(previous => new Map(previous).set(snapshot, updateReviews(previous.get(snapshot), playerId, value)));
+      setSimulation(null);
+    }
+  }
   const previewMode = scenario || isExample ? 'scenario' : replay ? 'replay' : undefined;
   const canSupplement = !pending && !hasOverrides && replay && canSupplementLiveMatch(replay.snapshot, supplementContext());
-  const roundNumber = previewMode ? undefined : selectedRecord?.index ?? round?.index;
+  const roundNumber = previewMode ? undefined : activeReview ? roundCounter.current : selectedRecord?.index ?? round?.index;
   const viewedId = previewMode ? previewMode + '-' + previewKey : 'official-' + roundNumber;
   const groupText = card ? wechatReport(card, { mode: previewMode, round: roundNumber }) : '';
   const plainText = card ? verdictToPlainText(card, { mode: previewMode }) : '';
@@ -725,6 +780,7 @@ export function App() {
   const dark = theme === 'dark' || (theme === 'system' && systemDark);
 
   async function shareLedger() {
+    if (reviewingId.current !== null) return '请先确认本局评分。';
     if (isRoundArbitrating(currentRoundRef.current)) return '本局尚未锁定，请等仲裁结束。';
     if (reconcileReceipts(ledger).blocked) return '请先核对已填的到账金额。';
     if (!config.kook) {
@@ -775,7 +831,10 @@ export function App() {
       onChange={(event) => { void importFiles(Array.from(event.currentTarget.files ?? [])); event.currentTarget.value = ''; }} />
 
     <main ref={main} className="main" id="main-content">
-      {pending && round && (tab !== 'desk' || !currentPending) && <div className="banner amber spread">
+      {review && (tab !== 'desk' || !activeReview) && <div className="banner amber spread">
+        <span>上局待确认，尚未结算</span><button className="btn small quiet" onClick={() => selectRound(CURRENT)}>返回复核</button>
+      </div>}
+      {arbitrating && round && (tab !== 'desk' || !currentPending) && <div className="banner amber spread">
         <span>第 {round.index} 局仲裁中 · 剩余 <time>{formatArbitrationClock(round.secondsLeft)}</time></span><button className="btn small quiet" onClick={() => selectRound(CURRENT)}>返回仲裁</button>
       </div>}
       {importStatus && !drawer && <div className="banner import-report">
@@ -784,13 +843,16 @@ export function App() {
       </div>}
       {intakeError && !drawer && <div className="banner amber" role="status">{intakeError}</div>}
       {tab === 'desk' && <>
-        {!card && !currentPending ? <DropArea className="card welcome" onFiles={(files) => void importFiles(files)}>
+        {!card && !currentPending && !activeReview ? <DropArea className="card welcome" onFiles={(files) => void importFiles(files)}>
           <div className="hero-mark brand-mark" aria-hidden="true" />
           <h1 tabIndex={-1}>今晚有吗</h1>
           <p>看五路加扣分，一键复制微信战报</p>
           <AmountBar amounts={config.amounts} disabled={pending} editing={editAmounts && !pending} onApply={applyAmounts}
             onToggle={() => setEditAmounts(!editAmounts)} />
           {nativeMode ? <>
+            <label className="toggle-row">赛后先复核，再结算（可选 AI 判分）
+              <input role="switch" type="checkbox" checked={reviewFirst} onChange={event => setReviewFirst(event.target.checked)} />
+            </label>
             {!watching || !armed ? <button className="btn primary launch" disabled={connecting}
               onClick={() => void startTonight()}>{connecting ? '正在连接大厅…' : '开始今晚开黑（自动算分）'}</button> : null}
             {lobbyState && <p className="connection-note" role="status">{watching && <i className="online-dot" />} {lobbyState}</p>}
@@ -811,7 +873,9 @@ export function App() {
             {previewMode && <div className="banner blue spread preview-banner">
               <span>{previewMode === 'scenario' ? '示例局' : '离线试算'} · 不计入今晚账单，不用发包</span>
               <button className="btn quiet small" onClick={() => selectRound(CURRENT)}>返回当前对局</button>
-              {canSupplement && replay && <button className="btn small secondary" onClick={() => {
+              {canSupplement && replay && !!trialReviews.get(replay.snapshot)?.size &&
+                <span>撤销全部试算调整后可补录。正式复核需单独确认。</span>}
+              {canSupplement && replay && !trialReviews.get(replay.snapshot)?.size && <button className="btn small secondary" onClick={() => {
                 if (canSupplementLiveMatch(replay.snapshot, supplementContext()) && !isRoundArbitrating(currentRoundRef.current)) {
                   acceptLive(replay.snapshot, '本晚补录');
                   selectRound(CURRENT);
@@ -819,6 +883,21 @@ export function App() {
               }}>补录计入今晚</button>}
             </div>}
             <div className="round-verdict">
+            {activeReview && <section className="card">
+              <h2>第 {roundNumber} 局 · 赛后复核</h2>
+              <p>本局还未记账。确认评分后才会开始仲裁或锁单。请在下一局开始前确认。</p>
+              {scored?.billingEligibility?.eligible === false &&
+                <p className="banner amber">按当前证据将免单 · {scored.billingEligibility.reasons.join('、')}</p>}
+              {waitingForReview && <p className="fine-print">请先在下方处理 AI 建议，再确认评分。</p>}
+              <button className="btn primary" disabled={!reviewResult?.ok || inGame || waitingForReview}
+                onClick={() => acceptLive(activeReview.snapshot, activeReview.label, activeReview)}>
+                {activeReview.reviews.size ? '确认评分，进入结算' : '按自动分结算'}</button>
+              {reviewResult && !reviewResult.ok && <p role="alert">{reviewResult.eligibility.message}</p>}
+            </section>}
+            {nativeMode && snapshot && scored && (activeReview || replay || isExample) &&
+              <PlayReview snapshot={snapshot} scored={scored} onChange={changeReview} disabled={inGame}
+                onHold={activeReview ? setWaitingForReview : undefined}
+                key={JSON.stringify([snapshot.origin, snapshot.matchId, roleOverrides])} />}
             {currentPending && round && <ArbitrationCard round={round} vote={votingState} allowHost={hostCanDecide(votingSessionRef.current)} onDecide={decide} />}
             {card && <>
               <VerdictSummary card={card} preview={Boolean(previewMode)}>
@@ -831,11 +910,16 @@ export function App() {
             </>}
             </div>
             {scored && <ScoreBoard preview={Boolean(previewMode)} scored={scored} snapshot={snapshot} overrides={roleOverrides} card={card ?? undefined}
-              context={(previewMode ? '模拟复盘 · 不发包' : '第' + roundNumber + '局' + (currentPending ? ' · 待定' : '')) +
+              context={(previewMode ? '模拟复盘 · 不发包' : '第' + roundNumber + '局' + (currentPending || activeReview ? ' · 待定' : '')) +
                 (scored.billingEligibility?.eligible === false ? ' · 仅供参考' : '')}
               previousScores={oldPreview?.ok ? oldPreview.scored.scores : undefined}
               onOverride={replay ? (value) => {
                 setSimulation(null);
+                setTrialReviews(previous => {
+                  const next = new Map(previous);
+                  next.delete(replay.snapshot);
+                  return next;
+                });
                 if (Object.keys(value).length) modifiedReplays.current.add(replay.snapshot.matchId);
                 setOverrides((previous) => ({ ...previous, [replay.snapshot.matchId]: value }));
               } : undefined} />}
@@ -860,10 +944,11 @@ export function App() {
         </nav>}
       </>}
       {tab === 'ledger' && <NightBill key={sessionId} ledger={ledger} reportText={nightLedgerToPlainText(ledger)} count={rounds.length} connected={Boolean(config.kook)} locked={pending}
-        onBack={() => selectRound(CURRENT)} onReceipt={(id, fen) => setReceipts((previous) =>
+        reviewing={!!review} onBack={() => selectRound(CURRENT)} onReceipt={(id, fen) => setReceipts((previous) =>
           updateReceiptForIdentity(previous, id, fen, officialPlayers, kookPrefs.bindings))}
         onShare={shareLedger} onReset={resetTonight} />}
       {tab === 'settings' && <NightSettings config={config} locked={pending}
+        review={nativeMode ? { enabled: reviewFirst, pending: !!review, set: setReviewFirst } : undefined}
         players={lobbyPlayers.length ? lobbyPlayers : players} openingReady={lobbyPlayers.length === 5}
         kook={kookPrefs} token={token}
         onApply={applySettings} onKook={updateKook} onOpening={() => void sendOpeningCard()} onScenario={(id) => selectRound({ kind: 'scenario', id })}

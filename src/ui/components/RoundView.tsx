@@ -127,7 +127,7 @@ export function ScoreBoard({ scored, snapshot, overrides, onOverride, previousSc
 
   return <section className="card scores" aria-label="五人公平评分">
     <div className="spread">
-      <h2>五人公平评分 <small>队内均分 100</small></h2>
+      <h2>五人公平评分 <small>自动分队内均分 100</small></h2>
       {canEdit && <button className="btn small secondary" aria-controls={labelId} aria-expanded={editing}
         onClick={() => setEditing(!editing)}>{editing ? '收起分路校正' : '校正分路试算'}</button>}
     </div>
@@ -182,6 +182,7 @@ export function ScoreBoard({ scored, snapshot, overrides, onOverride, previousSc
             </span>
             <span className="score-readout">
               <b>{player.normalizedScore.toFixed(1)}</b>
+              {player.review && <span className={tone(player.review.delta)}>AI 复核 {signed(player.review.delta * 10)}</span>}
               {previous && <span>旧版 {previous.normalizedScore.toFixed(1)}</span>}
               <span>{player.roleKnown === false ? '分路待确认' : status || band.label}</span>
               {player.hasImmunity && <span className="gain">高光免死</span>}
@@ -190,6 +191,7 @@ export function ScoreBoard({ scored, snapshot, overrides, onOverride, previousSc
           </button>
           <div className={'score-detail ' + (expanded ? 'expanded' : '')} id={detailId} aria-hidden={!expanded} inert={!expanded}>
             <div>
+              {player.review && <p className="fine-print">房主已采纳 · AI 复核 {signed(player.review.delta * 10)}　{player.review.reason}</p>}
               {e ? <ScoreDetails player={player} explanation={e} context={context} />
                 : <p className="muted">{player.roleKnown === false ? '双方分路未核实，不按默认位置解释表现。' : '这份记录只有分数和简评。'}</p>}
             </div>

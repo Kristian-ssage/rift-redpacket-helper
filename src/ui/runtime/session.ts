@@ -9,6 +9,7 @@ import type {
   MatchPlayerRef,
   MatchSnapshot,
   NightLedger,
+  PlayAdjustment,
   ScoredMatch,
   Role,
   VerdictCard,
@@ -114,6 +115,7 @@ export function processMatchSnapshot(params: {
   mode?: 'live' | 'replay';
   supplementSession?: SupplementSession;
   roleOverrides?: Partial<Record<string, Role>>;
+  reviews?: ReadonlyMap<string, PlayAdjustment>;
 }): SnapshotIntakeResult {
   const { snapshot, config, consecutiveLossesBefore, nowMs = Date.now() } = params;
   const replay = params.mode === 'replay';
@@ -143,6 +145,7 @@ export function processMatchSnapshot(params: {
     requireCompleteEvidence: !replay,
     allowStructuralPanelFallback: replay || (snapshot.origin === 'live-lobby' && snapshot.panelOnlyTrusted === true && snapshot.premadeVerified === true),
     roleOverrides: replay ? params.roleOverrides : undefined,
+    reviews: params.reviews,
   });
 
   const draft = evaluateMatch({

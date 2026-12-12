@@ -81,16 +81,17 @@ export function loadPreferences() {
   const channelId = typeof rawKook?.channelId === 'string' && /^\d+$/.test(rawKook.channelId) ? rawKook.channelId : '';
   const bindings = Object.fromEntries(Object.entries(rawKook?.bindings ?? {}).filter(([id, value]) => id && typeof value === 'string' && /^\d+$/.test(value)));
   return {
+    reviewFirst: stored.reviewFirst !== false,
     theme: (stored.theme === 'light' || stored.theme === 'dark' ? stored.theme : 'system') as ThemePreference,
     config: parsed.success ? { ...parsed.data, kook: undefined } : AppConfigSchema.parse({}),
     kook: { enabled: rawKook?.enabled === true, channelId, bindings },
   };
 }
 
-export function savePreferences(theme: ThemePreference, config: AppConfig, kook: KookPreferences) {
+export function savePreferences(theme: ThemePreference, config: AppConfig, kook: KookPreferences, reviewFirst = true) {
   try {
     localStorage.setItem(PREF_KEY, JSON.stringify({
-      theme, config: { amounts: config.amounts, features: config.features, copyToClipboard: config.copyToClipboard,
+      theme, reviewFirst, config: { amounts: config.amounts, features: config.features, copyToClipboard: config.copyToClipboard,
         scoringVersion: config.scoringVersion },
       kook: { enabled: kook.enabled, channelId: kook.channelId, bindings: kook.bindings },
     }));
@@ -106,7 +107,8 @@ function Switch({ label, checked, disabled, onChange }: {
   </label>;
 }
 
-export function NightSettings({ config, locked, players, openingReady, kook, token, onApply, onKook, onOpening, onScenario, openingStatus }: {
+export function NightSettings({ config, locked, players, openingReady, kook, token, onApply, onKook, onOpening, onScenario, openingStatus, review }: {
+  review?: { enabled: boolean; pending: boolean; set: (value: boolean) => void };
   config: AppConfig; locked: boolean; players: MatchPlayerRef[]; openingReady: boolean; kook: KookPreferences; token: string;
   onApply: (config: AppConfig) => void; onKook: (prefs: KookPreferences, token: string) => void;
   onOpening: () => void; onScenario: (id: string) => void; openingStatus: string;
@@ -136,7 +138,7 @@ export function NightSettings({ config, locked, players, openingReady, kook, tok
 
   return <div className="page-stack">
     <h1>规则与连接</h1>
-    {locked && <div className="banner amber" role="status">仲裁进行中，配置已锁定</div>}
+    {locked && <div className="banner amber" role="status">{review?.pending ? '复核' : '仲裁'}进行中，配置已锁定</div>}
     <section className="card"><h2>今晚金额档位</h2>
       <AmountEditor amounts={config.amounts} disabled={locked} showPresets onApply={(amounts) => onApply({ ...config, amounts })} />
     </section>
@@ -144,6 +146,7 @@ export function NightSettings({ config, locked, players, openingReady, kook, tok
       {([['mvpExemption', 'MVP 豁免'], ['highlightImmunity', '高光免死'], ['losingStreakFuse', '3 连跪熔断']] as const)
         .map(([key, label]) => <Switch label={label} key={key} disabled={locked} checked={config.features[key]}
           onChange={(value) => onApply({ ...config, features: { ...config.features, [key]: value } })} />)}
+      {review && <Switch label="赛后先复核，再结算（可选 AI 判分）" disabled={locked} checked={review.enabled} onChange={review.set} />}
       <Switch label="锁单后自动复制微信战报" disabled={locked} checked={config.copyToClipboard}
         onChange={(copyToClipboard) => onApply({ ...config, copyToClipboard })} />
     </section>

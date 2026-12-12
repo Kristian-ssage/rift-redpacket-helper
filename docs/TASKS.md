@@ -12,6 +12,8 @@
 
 ## v1.0 核心开发任务表
 
+本地任务 T10 · 2026-12-12 14:33 · Codex · `feat/local-postmatch-review` · 已在本机完成，未推送或合并。依赖 T09。控龙归属见 `src/lcu/normalize.ts`，桌面复核见 `src/ui/components/PlayReview.tsx`、`src-tauri/src/judge.rs` 及 [交接记录](./STATUS.md)。
+
 | Task ID | 任务名称 | 归属目录 | 前置依赖 | 状态 | 认领人 | 分支 / Commit | 核心验收标准 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **T00** | PRD 定稿（含 PDF）+ 多 Codex 协作规范搭建 | `docs/`, `AGENTS.md`, `README.md` | 无 | `DONE` | Sal / Antigravity | `main` | 完成 `PRD.md`、`PRD_BRIEF.md`、2 页 PDF、`AGENTS.md`、`TASKS.md`、`STATUS.md` |

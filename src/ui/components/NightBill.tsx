@@ -38,7 +38,8 @@ export function receiptDraftState(players: NightLedger['players'], drafts: Recei
   return { rows, hasInvalidDraft: rows.some((row) => !row.valid) };
 }
 
-export function NightBill({ ledger, count, connected, locked, reportText, onBack, onReceipt, onShare, onReset }: {
+export function NightBill({ ledger, count, connected, locked, reviewing, reportText, onBack, onReceipt, onShare, onReset }: {
+  reviewing?: boolean;
   ledger: NightLedger; count: number; connected: boolean; locked: boolean; reportText?: string; onBack: () => void;
   onReceipt: (id: string, fen: number | null) => void; onShare: () => Promise<string>; onReset: () => void;
 }) {
@@ -60,10 +61,10 @@ export function NightBill({ ledger, count, connected, locked, reportText, onBack
   const check = reconcileReceipts(ledger);
   const needsReview = check.blocked || hasInvalidDraft;
   const canShare = !locked && !needsReview;
-  const winner = locked ? '待仲裁结束' : needsReview ? '待核对到账' : !check.complete ? '待全员填到账' :
+  const winner = reviewing ? '待确认评分' : locked ? '待仲裁结束' : needsReview ? '待核对到账' : !check.complete ? '待全员填到账' :
     ledger.biggestWinners.map((p) => p.displayName).join('、') || '暂无';
   return <div className="page-stack"><h1>今晚账单</h1>
-    {locked && <div className="banner amber" role="status">仲裁进行中。请等本局锁定后再分享总账单或新开一晚。</div>}
+    {locked && <div className="banner amber" role="status">{reviewing ? '复核' : '仲裁'}进行中。请等本局锁定后再分享总账单或新开一晚。</div>}
     {count ? <>
       <section className="card" aria-label="收队总览">
         <div className="ledger-stats">

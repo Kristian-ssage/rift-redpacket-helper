@@ -1,7 +1,7 @@
 import { compareCulprit, compareMvp, evaluateMatch, resolveArbitration } from '../billing/rules';
 import {
   AppConfigSchema, ROLES, type AppConfig, type CalibrationMetric, type MatchPlayer, type MatchSnapshot,
-  type PlayerScore, type Role, type ScoreDimension, type ScoredMatch, type ScoringVersion, type TimelineEvent,
+  type PlayAdjustment, type PlayerScore, type Role, type ScoreDimension, type ScoredMatch, type ScoringVersion, type TimelineEvent,
 } from '../shared';
 import { ARCHETYPE_LABELS, championName, findArchetype } from './archetypes';
 import { scoreMatchV1 } from './engine-v1';
@@ -22,6 +22,14 @@ export interface ScoringOptions extends TimelineAnalysisOptions {
   allowStructuralPanelFallback?: boolean;
   requireCompleteEvidence?: boolean;
   roleOverrides?: Partial<Record<string, Role>>;
+  reviews?: ReadonlyMap<string, PlayAdjustment>;
+}
+
+// Reviews are supplied by the host UI only. Snapshot fields are never trusted.
+function acceptedReview(value?: PlayAdjustment): PlayAdjustment | undefined {
+  if (!value || !Number.isInteger(value.delta) || Math.abs(value.delta) > 15 ||
+      typeof value.reason !== 'string' || !value.reason.trim() || [...value.reason].length > 160) return;
+  return { delta: value.delta, reason: value.reason.trim() };
 }
 
 const ABS_WEIGHT = .72;
@@ -301,7 +309,10 @@ function evidenceSensitivity(
   });
   const base = build(scores);
   const signature = settlementSignature(base);
-  const bounds = hasRanges ? rankBounds(rated, won) : null;
+  const bounds = hasRanges ? rankBounds(rated, won).map(([low, high], i): Bounds => {
+    const shift = scores[i]!.review?.delta ?? 0;
+    return [low + shift, high + shift];
+  }) : null;
   const reasons = new Set<string>();
   for (let mask = 0; mask < 2 ** uncertain.length; mask++) {
     const scenario = scores.slice();
@@ -433,6 +444,7 @@ export function scoreMatch(match: MatchSnapshot, options: ScoringOptions = {}): 
     const { factor, team } = trace[i]!;
     const rawBeforeCalibration = dimensions.reduce((sum, d) => sum + d.contribution, 0);
     const player = assessment.player;
+    const review = acceptedReview(options.reviews?.get(player.playerId));
     const isolatedDeathAtMs = timeline.isolatedDeathByParticipantId.get(player.participantId) ?? null;
     const positive = [...dimensions].filter((d) => d.contribution >= .008)
       .sort((a, b) => b.contribution - a.contribution)[0];
@@ -449,7 +461,9 @@ export function scoreMatch(match: MatchSnapshot, options: ScoringOptions = {}): 
       playerId: player.playerId, displayName: player.displayName, champion: championName(player.champion),
       role: assessment.role ?? 'MIDDLE', roleKnown: assessment.role !== undefined,
       archetype: assessment.archetype ? ARCHETYPE_LABELS[assessment.archetype] : undefined,
-      normalizedScore: values[i]!, absoluteScore: Math.round((50 + 50 * p.absolute[1]) * 10) / 10,
+      ...(review && { review }),
+      normalizedScore: Math.round((values[i]! + (review?.delta ?? 0)) * 10) / 10,
+      absoluteScore: Math.round((50 + 50 * p.absolute[1]) * 10) / 10,
       evidenceCoverage: p.coverage,
       laneAdvantage: dimensions.reduce((sum, d) => sum + (d.laneAdvantage ?? 0) * d.weight, 0),
       projection: {

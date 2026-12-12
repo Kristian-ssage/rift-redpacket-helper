@@ -36,7 +36,9 @@ function formula(e: Explanation, player: PlayerScore) {
   return [
     ['起点', '100'], ['加分', signed(e.positive)], ['扣分', signed(e.negative)],
     ...(e.calibration ? [['校准', signed(e.calibration)]] : []),
-    ['队内换算', signed(e.team)], ['最终', player.normalizedScore.toFixed(1)],
+    ['队内换算', signed(e.team)],
+    ...(player.review ? [['AI 复核', signed(player.review.delta * 10)]] : []),
+    ['最终', player.normalizedScore.toFixed(1)],
   ] as const;
 }
 
@@ -51,7 +53,7 @@ function breakdownText(player: PlayerScore, e: Explanation, context: string) {
       (i.dimensions[0]?.referenceValue != null ? ' / 基准 ' + metricReading(i, 'reference') : '') +
       (i.paired ? ' / 对位 ' + metricReading(i, 'rival') : '（' + evidence(i) + '）')),
     ...(missing.length ? ['未计入 ' + missing.map(i => i.label).join('、')] : []),
-    '同项已合并分路和英雄专长。队内换算让全队均分保持 100。',
+    '同项已合并分路和英雄专长。复核前队内均分为 100。',
   ].join('\n');
 }
 
@@ -88,7 +90,7 @@ export function ScoreDetails({ player, explanation: e, context }: {
     <details className="method"><summary>分路基准和队内换算怎么算？</summary>
       <p>能对位的项目中，个人表现占 72%，对位差距占 28%。即使领先对手，低于分路基准仍可能扣分。存活项看阵亡频率，越低越好。对位缺项时对位部分记 0。</p>
       {primary.length > 0 && <p>{primary.join('')}</p>}
-      <p>队内从 100 分起步，逐一比较你与其他队友的综合表现，限制过大的分差，保证队内均分 100。表内已按实际分差折算，队友一侧的影响单列为「队内换算」。各项保留一位小数，尾差分摊到各项。</p>
+      <p>自动评分从 100 分起步，逐一比较你与其他队友的综合表现，保证自动分均值为 100。队友一侧的影响单列为「队内换算」。各项保留一位小数，尾差分摊到各项。房主采纳的 AI 复核分在换算后单独加减，每人最多 ±15 分，不影响队友得分。</p>
     </details>
     <div className="actions"><CopyText label="复制个人明细" text={breakdownText(player, e, context)} /></div>
   </div>;

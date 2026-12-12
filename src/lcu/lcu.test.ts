@@ -382,6 +382,57 @@ test('V2 缺 challenges 从时间轴补齐加权史诗参与、统计机会与�
   assert.equal(match.players[0]!.stats.epicMonsterParticipation, 0);
 });
 
+test('争龙双方都有伤害时，按最后一击归队，仅给同队助攻记一次参与', () => {
+  const match = normalizeMatchSnapshot({
+    rawMatch: makeRawMatch({ includeChallenges: false }), premadePlayerIds: null, ourPuuid: 'puuid-1',
+    rawTimeline: { events: [
+      { type: 'ELITE_MONSTER_KILL', timestamp: 500_000, monsterType: 'DRAGON',
+        killerId: 2, assistingParticipantIds: [7, 8, 1, 2, 1] },
+      { type: 'ELITE_MONSTER_KILL', timestamp: 1_500_000, monsterType: 'BARON_NASHOR',
+        killerId: 7, killerTeamId: 200, assistingParticipantIds: [1, 2, 6, 6] },
+    ] },
+  });
+  const kills = match.timeline!.events.filter((event) => event.type === 'epicMonsterKill');
+  assert.deepEqual(kills.map((e) => [e.teamId, e.killerId, e.assistingParticipantIds, e.stolen]), [
+    [100, 2, [1], null], [200, 7, [6], null],
+  ]);
+  assert.deepEqual(match.players.map((p) => p.stats.epicMonsterParticipation), [1.2, 1.2, 0, 0, 0, 2, 2, 0, 0, 0]);
+  assert.ok(match.players.every((p) => p.stats.epicMonsterParticipationComplete !== false &&
+    p.stats.epicMonsterOpportunityCount === 2 && p.stats.epicMonsterOpportunities === 3.2));
+});
+
+test('龙的助攻名单全是敌方时只给击杀者记参与，阵营矛盾或身份不明时仍保留待核', () => {
+  const dragon = {
+    type: 'ELITE_MONSTER_KILL', timestamp: 500_000, monsterType: 'DRAGON',
+    killerId: 2, killerTeamId: 100, assistingParticipantIds: [6, 7], stolen: false,
+  };
+  const infer = (
+    event: NonNullable<RawTimeline['events']>[number],
+    rawMatch = makeRawMatch({ includeChallenges: false }),
+  ) => normalizeMatchSnapshot({
+    rawMatch, premadePlayerIds: null, ourPuuid: 'puuid-1', rawTimeline: { events: [event] },
+  });
+  const solo = infer(dragon);
+  const kill = solo.timeline!.events[0]!;
+  assert.ok(kill.type === 'epicMonsterKill');
+  assert.deepEqual(kill.assistingParticipantIds, []);
+  assert.equal(kill.stolen, false);
+  assert.deepEqual(solo.players.map((p) => p.stats.epicMonsterParticipation), [0, 1.2, 0, 0, 0, 0, 0, 0, 0, 0]);
+  for (const event of [
+    { ...dragon, killerId: undefined },
+    { ...dragon, killerId: 999 },
+    { ...dragon, killerTeamId: 200 },
+    { ...dragon, assistingParticipantIds: [1, 6, 999] },
+    { ...dragon, assistingParticipantIds: undefined },
+  ]) {
+    assert.ok(infer(event).players.every((p) => p.stats.epicMonsterParticipationComplete === false &&
+      p.stats.epicMonsterParticipation === null));
+  }
+  const missingTeam = makeRawMatch({ includeChallenges: false });
+  missingTeam.participants![5]!.teamId = undefined;
+  assert.equal(infer(dragon, missingTeam).players[1]!.stats.epicMonsterParticipationComplete, false);
+});
+
 test('桌面与 Windows 探针共用脱敏，JSON 往返校验通过且无额外原始 ID', async () => {
   const match = cloneSample();
   match.matchId = 'synthetic-export';

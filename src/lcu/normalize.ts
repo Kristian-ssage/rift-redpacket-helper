@@ -316,20 +316,23 @@ export function normalizeTimeline(
     } else if (type === 'ELITE_MONSTER_KILL') {
       const killerId =
         typeof event.killerId === 'number' && event.killerId > 0 ? event.killerId : null;
+      const killerTeam = killerId === null ? undefined : teamByParticipantId.get(killerId);
       const reportedTeam = event.killerTeamId ?? event.teamId;
-      const inferredTeam = reportedTeam === 100 || reportedTeam === 200
-        ? reportedTeam
-        : killerId === null ? undefined : teamByParticipantId.get(killerId);
+      const inferredTeam = reportedTeam === 100 || reportedTeam === 200 ? reportedTeam : killerTeam;
       if (inferredTeam === undefined) continue;
+      // 争抢时名单可能包含双方。仅在最后一击与阵营相符时剔除敌方，未知身份不能当成敌方忽略。
+      const ids = event.assistingParticipantIds;
+      let assists = Array.isArray(ids) && ids.every((id) => teamByParticipantId.has(id)) ? ids : null;
+      if (assists && killerTeam === inferredTeam) {
+        assists = [...new Set(assists)].filter((id) => id !== killerId && teamByParticipantId.get(id) === killerTeam);
+      }
       events.push({
         type: 'epicMonsterKill',
         timestampMs: ts,
         monster: normalizeMonster(event.monsterType, event.monsterSubType),
         teamId: inferredTeam,
         killerId,
-        assistingParticipantIds: Array.isArray(event.assistingParticipantIds)
-          ? event.assistingParticipantIds.filter((id): id is number => typeof id === 'number')
-          : null,
+        assistingParticipantIds: assists,
         stolen: typeof event.stolen === 'boolean' ? event.stolen : null,
       });
     } else if (type === 'BUILDING_KILL' && (event.teamId === 100 || event.teamId === 200)) {
@@ -575,7 +578,7 @@ export function normalizeMatchSnapshot(params: {
     // Negative IDs are local display keys and can never match a real timeline participant.
     const participantId = participantIdKnown ? providerId : -(index + 1);
     const teamId = toTeamId(p.teamId);
-    if (participantIdKnown) teamByParticipantId.set(participantId, teamId);
+    if (participantIdKnown && (p.teamId === 100 || p.teamId === 200)) teamByParticipantId.set(participantId, teamId);
     const identity = participantIdKnown ? identityById.get(participantId) : undefined;
     const stats = p.stats ?? {};
 

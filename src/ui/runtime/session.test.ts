@@ -9,6 +9,9 @@ import { NightBill, parseReceiptDraft, receiptDraftState } from '../components/N
 import { createSyntheticPanelSnapshot } from '../../../fixtures/panel-only-sample';
 import { createMatchExport, mergeReplayFiles, parseReplayFile, readReplayFiles } from './match-files';
 import sample from '../../shared/mock-match.json';
+import { scoringExample } from '../mock/example';
+import { explainScore } from '../../scoring/explain';
+import { wechatReport } from '../../notifier/wechat';
 import { AppConfigSchema, ROLES, type MatchSnapshot, type ScoredMatch } from '../../shared';
 import {
   authorizeHostDecision,
@@ -42,6 +45,58 @@ function liveArbitrationSnapshot(): MatchSnapshot {
   });
   return snapshot;
 }
+
+test('复核给单人修正，替换和撤销均从自动分出发，重算付款档位，保留逐项明细', () => {
+  const snapshot = scoringExample();
+  const playerId = snapshot.players[0]!.playerId;
+  const reason = '先手控制保住双核';
+  const trial = (delta?: number, text = reason) => {
+    const result = processMatchSnapshot({ snapshot, mode: 'replay', config: AppConfigSchema.parse({}),
+      consecutiveLossesBefore: 0, reviews: delta === undefined ? undefined : new Map([[playerId, { delta, reason: text }]]) });
+    assert.ok(result.ok);
+    return result;
+  };
+  const original = trial();
+  const first = original.scored.scores[0]!;
+  const better = trial(15);
+  const worse = trial(-15);
+  const changed = better.scored.scores[0]!;
+  assert.equal(changed.normalizedScore, first.normalizedScore + 15);
+  assert.deepEqual(explainScore(changed), explainScore(first));
+  assert.deepEqual(better.scored.scores.slice(1), original.scored.scores.slice(1));
+  assert.ok(!better.draft.lockedCard!.payments.some(p => p.payer.playerId === playerId));
+  assert.equal(worse.draft.lockedCard!.payments.find(p => p.payer.playerId === playerId)?.amountYuan, 5);
+  const html = renderToStaticMarkup(createElement(ScoreBoard, { scored: better.scored, snapshot }));
+  assert.ok(html.includes(reason) && html.includes('+15.0'));
+  const report = wechatReport(better.draft.lockedCard!, { mode: 'replay' });
+  assert.ok(report.includes('AI 复核 +15.0') && !report.includes(reason));
+  for (const invalid of [-16, 16, 1.5, NaN, Infinity]) assert.deepEqual(trial(invalid).scored, original.scored);
+  assert.deepEqual(trial(5, ' ').scored, original.scored);
+  assert.deepEqual(trial(5, '字'.repeat(161)).scored, original.scored);
+  assert.deepEqual(trial().scored, original.scored);
+});
+
+test('导入的伪造修正不生效，复核不能绕过五排、身份与证据校验', () => {
+  const snapshot = liveArbitrationSnapshot();
+  const player = snapshot.players[0]!;
+  const review = { delta: 12, reason: '主动掩护队友撤退' };
+  const params = { snapshot, config: AppConfigSchema.parse({}), consecutiveLossesBefore: 0 };
+  const base = processMatchSnapshot(params);
+  assert.ok(base.ok);
+  Object.assign(player, { review });
+  const reviews = new Map([[player.playerId, review], ['unknown-person', review]]);
+  Object.assign(snapshot, { reviews });
+  const fresh = processMatchSnapshot(params);
+  assert.ok(fresh.ok);
+  assert.deepEqual(fresh.scored, base.scored);
+  assert.equal(processMatchSnapshot({ ...params, snapshot: asJsonReplay(snapshot), reviews }).ok, false);
+  player.participantIdKnown = false;
+  const revised = processMatchSnapshot({ ...params, reviews });
+  assert.ok(revised.ok);
+  assert.equal(revised.scored.scores.filter(s => s.review).length, 1);
+  assert.equal(revised.scored.billingEligibility?.eligible, false);
+  assert.deepEqual(revised.draft.lockedCard?.payments, []);
+});
 
 test('端到端联调：mock-match 经过 T02 过滤 → T03 评分脱节判定 → T04 账单 → T05/T05C 通知与总账单', async () => {
   const snapshot = liveArbitrationSnapshot();

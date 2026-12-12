@@ -47,7 +47,7 @@ export function explainScore(player: PlayerScore) {
   const points = entries.map(([, dims]) =>
     dims.reduce((sum, d) => sum + d.contribution, 0) * projection.pointsPerUnit);
   const { calibrationPoints, teamPoints, pointsPerUnit, pairWeight } = projection;
-  const delta = Math.round(player.normalizedScore * 10) - 1000;
+  const delta = Math.round(player.normalizedScore * 10) - 1000 - (player.review?.delta ?? 0) * 10;
   const parts = apportion([...points, calibrationPoints, teamPoints], delta);
   // A legacy, externally edited or incomplete score cannot support this breakdown.
   if (parts.reduce((sum, n) => sum + n, 0) !== delta) return null;
@@ -74,7 +74,9 @@ export function explainScore(player: PlayerScore) {
 }
 
 export function scoreHighlights(player: PlayerScore): string[] {
-  return explainScore(player)?.main.map(item => item.label + ' ' + signed(item.tenths)) ?? [];
+  const items = explainScore(player)?.main.map(item => item.label + ' ' + signed(item.tenths)) ?? [];
+  if (player.review) items.push('AI 复核 ' + signed(player.review.delta * 10));
+  return items;
 }
 
 export function metricReading(item: ScoreItem, kind: 'own' | 'rival' | 'reference' = 'own') {

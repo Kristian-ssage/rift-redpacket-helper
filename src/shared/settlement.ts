@@ -24,7 +24,14 @@ export interface ScoreDimension {
   evidence: 'paired' | 'absolute' | 'missing' | 'opponentMissing' | 'differentBasis' | 'structural';
 }
 
+/** Single host-approved correction per player, outside team normalization. */
+export interface PlayAdjustment {
+  delta: number;
+  reason: string;
+}
+
 export interface PlayerScore extends MatchPlayerRef {
+  review?: PlayAdjustment;
   role: Role;
   /** Team-normalized performance before applying billing immunity. */
   normalizedScore: number;
