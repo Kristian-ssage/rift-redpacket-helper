@@ -5,7 +5,7 @@
 ---
 
 ## 当前全局状态总览
-- **当前阶段**：T00～T06B 和 T08 已完成。Windows 房主可在赛后核对加扣分，复制微信投票与战报，手动记账。T07 仍需国服真机核对和有效校准样本。
+- **当前阶段**：T00～T06B、T08 和 T09 已完成。Windows 房主可在赛后核对加扣分，复制微信投票与战报，手动记账。T07 仍需国服真机核对和有效校准样本。
 - **最新可用文档**：
   - 完整版 PRD：[docs/PRD.md](./PRD.md)
   - 群友确认版 PRD（Markdown）：[docs/PRD_BRIEF.md](./PRD_BRIEF.md)
@@ -16,10 +16,12 @@
 
 ## 交接日志（按时间倒序，最新写在最上面）
 
-### [2026-12-12 12:03] Kristian-ssage / Codex — T09 Windows 构建接入
+### [2026-12-12 12:08] Kristian-ssage / Codex — T09 Windows 便携包与离线复盘交付
 
-- [Windows x64](../.github/workflows/windows.yml) 在主分支构建输入更新或手动触发时运行。仅上传程序、所需 DLL、提交号与校验值。首轮 Windows 编译及启动验证待运行结束后回填。
-- `npm run offline` 单独生成 `data/峡谷红包助手-离线版.html`。Chrome 已从本地文件打开，导入五局、核对评分、模拟结算与复制，深浅色及窄屏检查通过。
+- [74577c8](https://github.com/yangrenjie728/rift-redpacket-helper/commit/74577c86a930e91684f910338ebe81fbdaa8466a) 新增 [Windows 工作流](../.github/workflows/windows.yml) 和[离线生成脚本](../scripts/offline.mjs)。[首轮构建](https://github.com/yangrenjie728/rift-redpacket-helper/actions/runs/48928609880) 已完成，前端 167/167、Rust 10/10。Windows x64 从便携目录启动，主窗口「今晚有吗 · 峡谷红包局」打开且有响应。
+- [本轮便携包](https://github.com/yangrenjie728/rift-redpacket-helper/actions/runs/48928609880/artifacts/16596578221) 保留 30 天，包含 x64 GUI 程序、提交号与校验清单。已下载并比对归档与程序 SHA-256。程序未签名，SHA-256 为 `159c2b83fd751f82d3ed6461ee98dc8ecf43f5908a74c9af711804b7e07906ec`。下载及重建见 [README](../README.md)。
+- `npm run offline` 生成 `data/峡谷红包助手-离线版.html`。Chrome 断网打开示例，五人逐项合计等于终分。文件模式导入五局到首个结果 29 ms，切换明细 100 帧中 95% 的帧间隔不超过 17.5 ms，本机抽测无超过 50 ms 的帧。另通过桌面桥模拟两局结算。
+- 下一步优先 T07。真实国服五排监听、Windows 实际剪贴板粘贴至微信、原生导出及 KOOK 回调仍待实机联调。当前构建日志含既有 rustls ring provider 弃用警告，未影响启动。
 
 ### [2026-12-12 12:02] Kristian-ssage / Codex — T08 单局评分与微信战报
 
