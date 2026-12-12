@@ -26,6 +26,7 @@
 | **T06** | 桌面端 UI（启动定额、开盘认领兜底、配置页、5 分钟悬浮条、收队按钮） | `src/ui/` | T06A, T02, T03, T04, T05B, T05C | `DONE` | 872216051bill / Antigravity | `main` · 2026-12-09 18:55 | 已接入 T02 过滤、T03 评分、T04 账单/连败/总账单、T05/T05C KOOK 推送与剪贴板保底；启动页支持 5 人绑定核对与一键发开盘卡，裁判台支持导入 `MatchSnapshot` JSON 实算，跨页仲裁显示角落 5 分钟悬浮条 + 端到端集成测试。产出：[`src/ui/`](../src/ui/) |
 | **T06B** | Tauri 原生桥接（KOOK HTTP/WebSocket、LCU 纯只读监听、原生剪贴板） | `src-tauri/`, `src/ui/runtime/` | T06 | `DONE` | 872216051bill / Antigravity | `feat/T06B-tauri-native-bridge` → `main` · 2026-12-09 19:40 | 完成 Rust 原生 KOOK HTTPS 白名单代理、KOOK WebSocket `message_btn_click` 监听驱动 T05B/T05C、100% 纯只读 LCU WebSocket/GET 采集桥接与 Windows UTF-16LE 原生剪贴板；通过 `cargo test` 5/5、`npm test` 61/61、`npm run build` 与 `tauri build` Release `.exe`。产出：[`src-tauri/src/`](../src-tauri/src/)、[`tauri-bridge.ts`](../src/ui/runtime/tauri-bridge.ts) |
 | **T07** | 首局真实国服五排联调 + 前 10 场权重校准工具 | `scripts/calibrate/`, `fixtures/` | T02, T03 | `IN_PROGRESS` | 872216051bill / Antigravity | `main` · 2026-12-09 18:55 | 字段核对与前 10 场五路权重校准 CLI（`npm run calibrate`）及单测已完成，产出：[`scripts/calibrate/`](../scripts/calibrate/)、[`fixtures/README.md`](../fixtures/README.md)；待首局真实国服五排对局落盘至 `fixtures/private/` 后完成真机字段实测复核 |
+| **T08** | 单局评分拆解与微信群手动发包 | `src/scoring/`, `src/shared/`, `src/ui/`, `src/notifier/`, 相关测试与说明 | T03, T04, T05, T06 | `IN_PROGRESS` | Kristian-ssage / Codex | `feat/T08-score-receipts` · 2026-12-12 11:46 | 显示可核对的加扣分与结算原因，桌面与微信群简报同源，支持手动表决、复制与降级。保留 V2 分值和冻结规则。 |
 
 ---
 
