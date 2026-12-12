@@ -1,0 +1,82 @@
+name: Windows x64
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows.yml'
+      - 'src/**'
+      - 'src-tauri/**'
+      - 'scripts/**'
+      - 'fixtures/panel-only-sample.ts'
+      - 'index.html'
+      - 'package*.json'
+      - 'tsconfig*.json'
+      - 'vite.config.*'
+
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm test
+      - run: rustup default stable-x86_64-pc-windows-msvc
+      - name: Build embedded desktop app
+        run: npm run tauri -- build --no-bundle -- --locked
+      - name: Test native bridge
+        run: cargo test --release --locked --manifest-path src-tauri/Cargo.toml --features tauri/custom-protocol
+      - name: Check standalone HTML build
+        run: node scripts/offline.mjs
+      - name: Stage portable files and verify the window opens
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = New-Item -ItemType Directory -Path portable
+          $release = 'src-tauri/target/release'
+          $exe = 'rift-redpacket-helper.exe'
+          Copy-Item "$release/$exe" $out
+          if (Test-Path "$release/WebView2Loader.dll") {
+            Copy-Item "$release/WebView2Loader.dll" $out
+          }
+          $app = Start-Process -FilePath (Join-Path $out $exe) -WorkingDirectory $out.FullName -PassThru
+          try {
+            for ($i = 0; $i -lt 60; $i++) {
+              Start-Sleep -Milliseconds 500
+              $app.Refresh()
+              if ($app.HasExited) { throw "Early exit: $($app.ExitCode)" }
+              if ($app.MainWindowHandle -ne 0 -and $app.MainWindowTitle) { break }
+            }
+            if (-not $app.MainWindowTitle) { throw 'No main window within 30 seconds' }
+            Write-Host "Opened $($app.MainWindowTitle)"
+            Start-Sleep -Seconds 3
+            $app.Refresh()
+            if ($app.HasExited -or -not $app.Responding) { throw 'Unresponsive app' }
+          } finally {
+            if (-not $app.HasExited) { Stop-Process -InputObject $app -Force }
+          }
+          $env:GITHUB_SHA | Set-Content portable/commit.txt -Encoding ascii
+          $checksums = Get-ChildItem portable -File | Get-FileHash -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)" }
+          $checksums | Set-Content portable/SHA256SUMS.txt -Encoding ascii
+          $checksums
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: rift-redpacket-windows-x64
+          path: |
+            portable/rift-redpacket-helper.exe
+            portable/WebView2Loader.dll
+            portable/commit.txt
+            portable/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30

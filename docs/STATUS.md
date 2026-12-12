@@ -16,6 +16,11 @@
 
 ## 交接日志（按时间倒序，最新写在最上面）
 
+### [2026-12-12 12:03] Kristian-ssage / Codex — T09 Windows 构建接入
+
+- [Windows x64](../.github/workflows/windows.yml) 在主分支构建输入更新或手动触发时运行。仅上传程序、所需 DLL、提交号与校验值。首轮 Windows 编译及启动验证待运行结束后回填。
+- `npm run offline` 单独生成 `data/峡谷红包助手-离线版.html`。Chrome 已从本地文件打开，导入五局、核对评分、模拟结算与复制，深浅色及窄屏检查通过。
+
 ### [2026-12-12 12:02] Kristian-ssage / Codex — T08 单局评分与微信战报
 
 - 共享契约（11:48 已预告）：为让逐项加扣分能加回最终分，在 `src/shared/settlement.ts` 的 `PlayerScore` 增加可选 `projection`，记录 V2 各项折算系数、分路校准与队内参照。可选的 `ScoreDimension.referenceValue` 保留换回面板单位的分路基准。由评分引擎写入，界面和通知共用。既有分值、账单阈值与 MatchSnapshot 不变。旧记录与手工演练无拆分数据时仅展示已有信息。
