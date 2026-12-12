@@ -5,16 +5,24 @@
 ---
 
 ## 当前全局状态总览
-- **当前阶段**：v1.0 全部研发任务（`T00`～`T06B`）已 100% 完成并合入 `main`，包含完整桌面端 `.exe` 原生 KOOK HTTP/WebSocket 实时按钮回调、100% 纯只读国服 LCU 监听与原生剪贴板保底；全仓仅剩 **`T07` 首局真实国服五排对局落盘后的实测字段核对与前 10 场权重校准**。
+- **当前阶段**：T00～T06B 和 T08 已完成。Windows 房主可在赛后核对加扣分，复制微信投票与战报，手动记账。T07 仍需国服真机核对和有效校准样本。
 - **最新可用文档**：
   - 完整版 PRD：[docs/PRD.md](./PRD.md)
   - 群友确认版 PRD（Markdown）：[docs/PRD_BRIEF.md](./PRD_BRIEF.md)
   - 群友确认版 PRD（2 页 PDF）：[docs/峡谷红包局结算助手_PRD简略版_v1.0.pdf](./峡谷红包局结算助手_PRD简略版_v1.0.pdf)
-- **当前阻塞项**：无代码阻塞。仅待真实五排开黑打完首局（落盘脱敏 JSON 至 `fixtures/private/`）后运行 `npm run calibrate` 完成 `T07` 实机字段核对与权重校准。
+- **待实测**：现有五局可回放，尚无通过完整校准门槛的样本。请继续采集带赛前五排证据的战绩。
 
 ---
 
 ## 交接日志（按时间倒序，最新写在最上面）
+
+### [2026-12-12 12:02] Kristian-ssage / Codex — T08 单局评分与微信战报
+
+- 共享契约（11:48 已预告）：为让逐项加扣分能加回最终分，在 `src/shared/settlement.ts` 的 `PlayerScore` 增加可选 `projection`，记录 V2 各项折算系数、分路校准与队内参照。可选的 `ScoreDimension.referenceValue` 保留换回面板单位的分路基准。由评分引擎写入，界面和通知共用。既有分值、账单阈值与 MatchSnapshot 不变。旧记录与手工演练无拆分数据时仅展示已有信息。
+- [199c434](https://github.com/yangrenjie728/rift-redpacket-helper/commit/199c4344940d579acb6ca85ba8f169b74f35323c) 新增 `src/scoring/explain.ts`、`src/ui/components/ScoreDetails.tsx`、`src/notifier/wechat.ts`。每个人能追溯分路基准、对位差、缺项与队内换算，逐项相加等于最终分。只列主要加扣项的短报与个人明细同源。
+- 修复同名候选人、零元豁免、安慰包高光免死与四人投票资格。收队按分核账，未锁单或金额冲突时拦截分享。示例和离线复盘不入账。
+- `npm test` 167/167、`npm run build`、KOOK 本地预览均通过。五局私有样本与基线分值和应发结果相同。Chrome 360～1440 px、深浅色、减弱动效、剪贴板失败回退通过。模拟桌面桥两局覆盖同名豁免、4/4 投票、锁单复制和到账校验。未连接真实微信、KOOK 或国服客户端。
+- 接手优先继续 T07 真机联调。`npm run calibrate` 五局可回放，校准及留出均为 0，保留现有权重。
 
 ### [2026-12-12 04:00] Kristian-ssage / Antigravity — 国服五局实测修复、原生脱敏导出与「今晚有吗」前端彻底重构
 
