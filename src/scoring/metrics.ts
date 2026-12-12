@@ -8,6 +8,8 @@ export interface Metric {
   value: number | null;
   raw: number | null;
   rawIsLowerBound?: boolean;
+  /** Convert a calibrated threshold back into the same units as raw. */
+  reference?: (baseline: number) => number | null;
   expected: number;
   opportunity: number;
   basis: string;
@@ -149,28 +151,31 @@ export function buildMetrics(
 
   return {
     participation: metric('参团贡献', participation, 1, 'KP%', {
+      reference: b => relevantKills && involved !== null && relevantKills >= involved
+        ? 100 * b / (.60 / KP_EXPECTED[role] + .40 * relevantKills / minutes / FIGHT_RATE[role]) : null,
       raw: kp === null ? null : kp * 100, absoluteOnly: true, opportunity: kpOpportunity ?? 1,
       opportunityBounds: kpOpportunity === null ? [team.knownKillCount / (team.knownKillCount + 5), 1] : undefined,
     }),
     earlyParticipation: metric('前 15 分钟参团', earlyParticipation === null || !early?.length
       ? earlyParticipation : earlyParticipation / early.length, KP_EXPECTED[role], '次', {
+      reference: b => early?.length ? b * early.length : null,
       raw: earlyParticipation, opportunity: early ? early.length / (early.length + 5) : 1,
       opportunityBounds: early ? undefined : [0, 1], absoluteOnly: true,
     }, 1),
     kda: metric('有效 KDA', effectiveKda === null ? null : Math.log1p(effectiveKda), Math.log1p(2.4), '', {
-      raw: effectiveKda, ...activityBounds,
+      reference: Math.expm1, raw: effectiveKda, ...activityBounds,
     }),
     survival: metric('存活稳定性', deaths === null ? null : 1 / (1 + deaths / minutes * 4), .61, '死亡/10 分钟', {
-      raw: rate(deaths, 10), ...activityBounds,
+      reference: b => (1 / b - 1) * 10 / 4, raw: rate(deaths, 10), ...activityBounds,
     }, 1),
     damageShare: metric('输出效率 · 队内伤害', damageShare, DAMAGE_SHARE[role], '%', {
-      raw: damageShare === null ? null : damageShare * 100,
+      reference: b => b * 100, raw: damageShare === null ? null : damageShare * 100,
       ...(team.totalDamage === null && reportedDamageShare !== null ? { valueBounds: [0, 1] } : {}),
     }, 1),
     damageEfficiency: metric('输出效率 · 伤害/经济', damage === null || gold === null || gold === 0 ? null :
       damage / gold, role === 'UTILITY' ? 1.02 : role === 'BOTTOM' ? 1.8 : 1.6, '伤害/经济'),
     tower: metric('推塔贡献', tower === null ? null : Math.log1p(Math.min(won ? 260 : 320, tower) / 75),
-      Math.log1p((role === 'BOTTOM' ? 112 : 100) / 75), '伤害/分钟', { raw: tower },
+      Math.log1p((role === 'BOTTOM' ? 112 : 100) / 75), '伤害/分钟', { reference: b => Math.expm1(b) * 75, raw: tower },
       Math.log1p((won ? 260 : 320) / 75)),
     goldRate: metric('经济积累', rate(gold), GOLD_RATE[role], '金币/分钟'),
     laneGold: metric('对线阶段经济', phase.gold, GOLD_RATE[role] * phaseMinutes, '金币'),
@@ -196,6 +201,7 @@ export function buildMetrics(
     takenShare: metric('有效团队承伤', taken === null || deaths === null || team.totalTaken === null ? null :
       share(taken, team.totalTaken)! / (1 + Math.max(0, deaths / minutes * 10 - 1.3)), .19, '折算占比', {}, 1),
     epic: metric('史诗野怪参与', epicRatio, comparableEpic === 'timeline' ? .38 : .10, '加权参与', {
+      reference: b => comparableEpic === 'timeline' ? opportunities ? b * opportunities : null : b * minutes,
       raw: epic, basis: comparableEpic,
       opportunity: encounterCount === null ? 1 : encounterCount / (encounterCount + 5),
       opportunityBounds: s.epicMonsterParticipationComplete === false || (verifiedEncounters === null && comparableEpic === 'timeline') ? [0, 1] : undefined,

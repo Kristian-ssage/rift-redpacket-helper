@@ -1,3 +1,4 @@
+import { consolationPlan, withBillingImmunity } from '../billing/rules';
 import { playerDisplayName } from '../shared';
 /**
  * T05B · KOOK 频道按钮投票 + 房主桌面兜底（供 T06 注入 IO）。
@@ -45,6 +46,7 @@ export interface VotingSessionOptions {
   request: ArbitrationRequest;
   scored?: ScoredMatch;
   amounts?: AppConfig['amounts'];
+  highlightImmunity?: boolean;
   /** 游戏 playerId → KOOK userId 映射。 */
   userIdsByPlayerId: KookUserMap;
   /** 当局五人。 */
@@ -201,9 +203,10 @@ export function createVotingSession(
   deps: VotingSessionDeps,
 ): VotingSession {
   const {
-    request, scored, amounts, userIdsByPlayerId, players, channelId, nowMs, roundId, botToken,
+    request, amounts, userIdsByPlayerId, players, channelId, nowMs, roundId, botToken,
     windowMs = VOTING_WINDOW_MS,
   } = options;
+  const scored = options.scored && withBillingImmunity(options.scored, options.highlightImmunity ?? true);
   const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const deadlineMs = nowMs + windowMs;
 
@@ -249,10 +252,23 @@ export function createVotingSession(
         subjectScore.normalizedScore < 70 ? '扣分' : '脱节'));
       lines.push(`触发规则 · ${trigger}${evidence ? ` · ${evidence}` : ''}`);
     }
-    if (amounts) lines.push(request.verdict === 'atonement'
-      ? `通过后 · ${playerDisplayName(request.subject.displayName)} 发 ${amounts.atonementYuan} 元 / 4 包，限其余四人抢。`
-      : `通过后 · 其余四人各发 ${amounts.consolationPerPlayerYuan} 元给 ${playerDisplayName(request.subject.displayName)}。`);
-    lines.push('4 人都同意才发包。有人点免单，或者 5 分钟内没凑齐 4 票，这把就不用发。');
+    let zeroPool = false;
+    if (amounts && request.verdict === 'atonement') {
+      zeroPool = amounts.atonementYuan === 0;
+      lines.push(zeroPool ? '赎罪包额度为 0 元，通过后也无需发包。'
+        : `通过后 · ${playerDisplayName(request.subject.displayName)} 发 ${amounts.atonementYuan} 元 / 4 包，限其余四人抢。`);
+    } else if (amounts) {
+      const { payers, immune } = consolationPlan(others, scored?.scores ?? []);
+      const amount = amounts.consolationPerPlayerYuan;
+      zeroPool = !payers.length || amount === 0;
+      if (!amount) lines.push('安慰包额度为 0 元，通过后也无需发包。');
+      else if (!payers.length) lines.push('四名队友均高光免死，通过后也无需发包（共 0 元）。');
+      else {
+        if (immune.length) lines.push(`${immune.map((p) => playerDisplayName(p.displayName)).join('、')} 高光免死，仍需投票，无需发包。`);
+        lines.push(`通过后 · ${payers.length} 人各发 ${amount} 元给 ${playerDisplayName(request.subject.displayName)}（共 ${payers.length * amount} 元）。`);
+      }
+    }
+    if (!zeroPool) lines.push('4 人都同意才发包。有人点免单，或者 5 分钟内没凑齐 4 票，这把就不用发。');
     for (const player of others) {
       const kookUserId = mappedId(player.playerId);
       if (!kookUserId) { setupError = 'mapping_invalid'; continue; }
@@ -261,7 +277,7 @@ export function createVotingSession(
     if (others.length !== 4 || voters.length !== 4 || byId.get(request.subject.playerId) === undefined) {
       setupError = 'mapping_invalid';
     }
-    buttons.push(addButton('approve', '同意发包', { kind: 'approve' }, 'primary'));
+    buttons.push(addButton('approve', zeroPool ? '同意判定' : '同意发包', { kind: 'approve' }, 'primary'));
     buttons.push(addButton('reject', '本局免单', { kind: 'reject' }, 'danger'));
   } else {
     title = '带飞局 · 5 分钟 MVP 豁免';

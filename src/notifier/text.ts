@@ -45,7 +45,7 @@ export function nightLedgerToPlainText(ledger: NightLedger): string {
         : `实际到账：未录入 / 部分缺失（${reported.length}/${ledger.players.length} 人），实际到账未知`,
     receiptsKnown && ledger.biggestWinners.length > 0
       ? `🏆 今晚最大赢家：${ledger.biggestWinners.map((p) => playerDisplayName(p.displayName)).join('、')}`
-      : partial
+      : receiptsKnown ? '🏆 今晚最大赢家：暂无' : partial
         ? `🏆 今晚最大赢家：还有 ${missing} 人没记账，补齐后揭晓`
         : '🏆 今晚最大赢家：实际到账未录入，待确认',
     ledger.topPayers.length > 0

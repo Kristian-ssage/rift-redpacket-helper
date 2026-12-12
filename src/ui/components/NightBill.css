@@ -1,0 +1,22 @@
+.receipt-summary {
+  margin-bottom: 14px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.banner.receipt-summary[data-error="true"] {
+  color: var(--red);
+  background: var(--red-soft);
+  border-color: transparent;
+}
+.receipt-preview { margin-top: 10px; min-width: 0; }
+.receipt-preview summary {
+  cursor: pointer;
+  padding-block: 8px;
+  color: var(--muted);
+  font-size: 14px;
+}
+.receipt-preview textarea { font-size: 14px; line-height: 1.6; }
+@media (max-width: 440px) {
+  .ledger-table :is(th, td):last-child { padding-right: 0; }
+  .ledger-table td input:not([type="checkbox"]) { padding-inline: 7px; }
+}

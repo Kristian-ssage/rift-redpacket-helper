@@ -1,3 +1,4 @@
+import { scoreHighlights } from '../scoring/explain';
 import { playerDisplayName } from '../shared';
 /** KOOK CardMessage 纯构造函数：只消费 src/shared 的锁定账单类型，不发请求、不读配置。 */
 import type { AppConfig, MatchPlayerRef, NightLedger, PlayerScore, VerdictCard, VerdictKind } from '../shared';
@@ -89,8 +90,8 @@ export function scoreBoardLines(scores: PlayerScore[]): string[] {
     const score = player.normalizedScore;
     const tier = score > 115 ? '大腿' : score >= 85 ? '安全区' : score >= 70 ? '微躺' : '突破口';
     const reasons = player.reasons;
-    const reason = reasons?.find((r) => score < 85 ? r.endsWith('扣分') : r.endsWith('加分')) ??
-      reasons?.[0] ?? (player.isolatedDeathAtMs !== null ? '终局孤身脱节' : '综合分路表现');
+    const reason = scoreHighlights(player).join('，') || (reasons?.find((r) => score < 85 ? r.endsWith('扣分') : r.endsWith('加分')) ??
+      reasons?.[0] ?? (player.isolatedDeathAtMs !== null ? '终局孤身脱节' : '综合分路表现'));
     return `${player.roleKnown === false ? '分路待核' : ROLE_NAME[player.role]} · ${playerDisplayName(player.displayName)}${player.champion ? `（${truncate(player.champion, 24)}）` : ''} · ${score.toFixed(1)} · ${tier}${player.hasImmunity ? ' / 免死' : ''} · ${truncate(reason, 60)}`;
   });
 }
@@ -226,7 +227,7 @@ export function buildNightLedgerCardMessage(ledger: NightLedger): KookCardMessag
       textType: 'plain-text',
       content: receiptsKnown && ledger.biggestWinners.length > 0
         ? `🏆 今晚最大赢家：${winnerNames}`
-        : partial
+        : receiptsKnown ? '🏆 今晚最大赢家：暂无' : partial
           ? `🏆 今晚最大赢家：还有 ${missing} 人没记账，补齐后揭晓`
           : '🏆 今晚最大赢家：实际到账未录入，待确认',
       optional: false,

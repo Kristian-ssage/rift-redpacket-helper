@@ -2,7 +2,7 @@
  * T06 · 桌面端真实模块接线层（纯 TypeScript，浏览器安全）。
  * 串起 T02 过滤、T03 评分与脱节判定、T04 账单状态机与总账单、T05/T05C KOOK 卡片与剪贴板保底。
  */
-import { playerDisplayName } from '../../shared';
+import { distinguishPlayer, playerDisplayName } from '../../shared';
 import type {
   AppConfig,
   ArbitrationDecision,
@@ -309,6 +309,7 @@ export function createRuntimeVotingSession(params: {
       request: params.draft.request,
       scored: params.draft.scored,
       amounts: params.draft.config.amounts,
+      highlightImmunity: params.draft.config.features.highlightImmunity,
       userIdsByPlayerId: params.config.kook.userIdsByPlayerId,
       players: params.players,
       channelId: params.config.kook.channelId,
@@ -419,11 +420,19 @@ export function buildSessionNightLedger(params: {
   const { sessionId, players, rounds, receiptsFenByPlayerId, userIdsByPlayerId } = params;
   // 若配置了有效数字 KOOK ID，同一 KOOK 用户下的大号/小号自动归并，否则按原 playerId 汇总
   const identityByPlayerId = ledgerIdentities(players, userIdsByPlayerId);
-  const displayNameByIdentity: Record<string, string> = {};
-  for (const player of players) {
-    const kookId = identityByPlayerId[player.playerId];
-    if (kookId) displayNameByIdentity[kookId] ??= player.displayName;
+  // For namesakes, keep the first position seen this evening even if they swap lanes later.
+  const firstSeen = new Map<string, MatchPlayerRef>();
+  for (const round of rounds) for (const p of round.scored.scores) {
+    if (!firstSeen.has(p.playerId)) firstSeen.set(p.playerId, p);
   }
+  const byIdentity = new Map<string, MatchPlayerRef>();
+  for (const player of players) {
+    const key = identityByPlayerId[player.playerId] ?? player.playerId;
+    if (!byIdentity.has(key)) byIdentity.set(key, firstSeen.get(player.playerId) ?? player);
+  }
+  const roster = Array.from(byIdentity.values());
+  const displayNameByIdentity = Object.fromEntries(Array.from(byIdentity,
+    ([key, player]) => [key, distinguishPlayer(player, roster)]));
   return summarizeNightLedger({
     sessionId,
     players,

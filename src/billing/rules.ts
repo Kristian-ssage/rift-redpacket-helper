@@ -1,4 +1,4 @@
-import { championLabel } from '../shared';
+import { championLabel, distinguishPlayer } from '../shared';
 import type {
   AppConfig,
   ArbitrationDecision,
@@ -70,12 +70,35 @@ const VERDICT_TITLES: Record<VerdictKind, string> = {
   manual: '手动裁定',
 };
 
-function toRef(player: PlayerScore): MatchPlayerRef {
-  return { playerId: player.playerId, displayName: player.displayName };
+function toRef(player: PlayerScore, team: PlayerScore[]): MatchPlayerRef {
+  return { playerId: player.playerId, displayName: distinguishPlayer(player, team) };
 }
 
 function isImmune(player: PlayerScore, features: AppConfig['features']): boolean {
   return features.highlightImmunity && player.hasImmunity;
+}
+
+/** 已有评分用于切换规则试算时，免死标记与名场面说明也要遵循本局开关。 */
+export function withBillingImmunity(scored: ScoredMatch, enabled: boolean): ScoredMatch {
+  if (enabled) return scored;
+  return {
+    ...scored,
+    scores: scored.scores.map((p) => p.hasImmunity ? { ...p, hasImmunity: false } : p),
+    highlights: scored.highlights.map((event) => ({
+      ...event, description: event.description.replace(/，触发高光免死金牌(（结算面板）)?$/, '$1'),
+    })),
+  };
+}
+
+/** 安慰包免死只改变付款名单，表决资格仍属于当事人之外的四名队友。 */
+export function consolationPlan(
+  voters: MatchPlayerRef[], scores: PlayerScore[],
+) {
+  const immuneIds = new Set(scores.filter((p) => p.hasImmunity).map((p) => p.playerId));
+  return {
+    payers: voters.filter((p) => !immuneIds.has(p.playerId)),
+    immune: voters.filter((p) => immuneIds.has(p.playerId)),
+  };
 }
 
 function computeCarryPayments(
@@ -83,7 +106,7 @@ function computeCarryPayments(
   config: Pick<AppConfig, 'amounts' | 'features'>,
   exemptPlayerId: string | null,
 ): RedPacketInstruction[] {
-  const recipients = scores.filter((p) => p.normalizedScore > 115).map(toRef);
+  const recipients = scores.filter((p) => p.normalizedScore > 115).map(p => toRef(p, scores));
   const payers = scores.filter(
     (p) =>
       p.normalizedScore < 85 &&
@@ -93,7 +116,7 @@ function computeCarryPayments(
   if (recipients.length === 0 || payers.length === 0) return [];
   return payers
     .map((payer) => ({
-      payer: toRef(payer),
+      payer: toRef(payer, scores),
       eligibleRecipients: recipients,
       amountYuan:
         payer.normalizedScore < 70
@@ -109,8 +132,9 @@ function buildFinalCard(
   decision: ArbitrationDecision,
   timedOut: boolean,
 ): VerdictCard {
-  const { matchId, won, kind, scored, config, request, subject } = draft;
-  const players = scored.scores.map(toRef);
+  const { matchId, won, kind, config, request, subject } = draft;
+  const scored = withBillingImmunity(draft.scored, config.features.highlightImmunity);
+  const players = scored.scores.map(p => toRef(p, scored.scores));
   let payments: RedPacketInstruction[] = [];
   let exemptedPlayer: MatchPlayerRef | null = null;
   let summary: string;
@@ -149,7 +173,7 @@ function buildFinalCard(
           ? `MVP ${request?.kind === 'exemption' ? request.mvp.displayName : ''} 使用豁免牌免除 ${exemptedPlayer.displayName}，剩余无人付款，本局转全员 0 元免单。`
           : `MVP ${request?.kind === 'exemption' ? request.mvp.displayName : ''} 使用豁免牌免除 ${exemptedPlayer.displayName}，奖池直接减少对应金额，其余付款人不补差价。`;
     } else if (payments.length === 0) {
-      summary = '当前微躺与突破口档位均为 0 元，本局无红包指令。';
+      summary = '本局涉及的付款档位为 0 元，全员免单。';
     } else if (timedOut) {
       summary = '5 分钟仲裁超时未指定豁免人，按不豁免锁定，付款组照固定档位发包。';
     } else if (!config.features.mvpExemption) {
@@ -177,18 +201,19 @@ function buildFinalCard(
             ? `其余 ${others.length} 人 4/4 全票通过，战犯 ${subject.displayName} 发 ${config.amounts.atonementYuan} 元（${others.length} 个包）拼手气。`
             : '4/4 全票通过，但战犯赎罪包当前额度为 0 元，本局无红包指令。';
       } else {
-        if (config.amounts.consolationPerPlayerYuan > 0) {
-          payments = others.map((other) => ({
-            payer: other,
-            eligibleRecipients: [subject],
-            amountYuan: config.amounts.consolationPerPlayerYuan,
-            packetCount: 1,
+        const amount = config.amounts.consolationPerPlayerYuan;
+        const { payers, immune } = consolationPlan(others, scored.scores);
+        if (amount === 0) {
+          summary = '4/4 全票通过，但安慰包当前额度为 0 元，本局无红包指令。';
+        } else if (!payers.length) {
+          summary = '4/4 全票通过，四名队友均高光免死，本局 0 元免单。';
+        } else {
+          payments = payers.map((payer) => ({
+            payer, eligibleRecipients: [subject], amountYuan: amount, packetCount: 1,
           }));
+          const immunity = immune.length ? `${immune.length} 人高光免死，` : '';
+          summary = `4/4 全票通过，${immunity}${payers.length} 人各发 ${amount} 元安慰包给 ${subject.displayName}（共 ${amount * payers.length} 元）。`;
         }
-        summary =
-          payments.length > 0
-            ? `4/4 全票通过，其余 ${others.length} 人每人发 ${config.amounts.consolationPerPlayerYuan} 元安慰包（共 ${config.amounts.consolationPerPlayerYuan * others.length} 元）给 ${subject.displayName}。`
-            : '4/4 全票通过，但安慰包当前额度为 0 元，本局无红包指令。';
       }
     } else {
       summary = timedOut
@@ -280,8 +305,9 @@ export function evaluateMatch(input: EvaluateMatchInput): BillingDraft {
     }
 
     const mvp = [...recipients].sort(compareMvp)[0]!;
-    const request: ArbitrationRequest | null = config.features.mvpExemption
-      ? { kind: 'exemption', mvp: toRef(mvp), candidates: payers.map(toRef) }
+    const candidates = computeCarryPayments(scored.scores, config, null).map(p => p.payer);
+    const request: ArbitrationRequest | null = config.features.mvpExemption && candidates.length > 0
+      ? { kind: 'exemption', mvp: toRef(mvp, scored.scores), candidates }
       : null;
 
     const draft: BillingDraft = {
@@ -308,7 +334,7 @@ export function evaluateMatch(input: EvaluateMatchInput): BillingDraft {
     .sort(compareCulprit);
 
   if (lowScorers.length > 0) {
-    const culprit = toRef(lowScorers[0]!);
+    const culprit = toRef(lowScorers[0]!, scored.scores);
     return {
       matchId,
       won,
@@ -329,7 +355,7 @@ export function evaluateMatch(input: EvaluateMatchInput): BillingDraft {
 
   if (isolatedPlayers.length > 0) {
     const culpritScore = isolatedPlayers[0]!;
-    const culprit = toRef(culpritScore);
+    const culprit = toRef(culpritScore, scored.scores);
     const kind: 'offset' | 'atonement' =
       culpritScore.normalizedScore > 115 ? 'offset' : 'atonement';
     return {

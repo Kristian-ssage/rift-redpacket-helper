@@ -99,6 +99,7 @@ function evaluatePlayer(
       dimensions.push({
         key: specialty ? `${metric}-specialty` : metric, label, weight,
         absolute: abs, laneAdvantage: pair, contribution, ourValue: mine.raw, enemyValue: rival?.raw ?? null,
+        referenceValue: mine.reference ? mine.reference(baseline) : baseline,
         ...(mine.rawIsLowerBound ? { ourValueIsLowerBound: true } : {}),
         ...(rival?.rawIsLowerBound ? { enemyValueIsLowerBound: true } : {}),
         unit: mine.unit, evidence: !observed ? 'missing' : differentBasis || distinctSpecialty
@@ -181,7 +182,7 @@ interface Point {
  * A lower player's own absolute performance caps what that player can lose to each teammate.
  * For each input, its score is monotone in its own raw/absolute values and antitone in rivals'.
  */
-function normalized(points: Point[], won: boolean): number[] {
+function normalized(points: Point[], won: boolean, trace?: { factor: number; team: number }[]): number[] {
   const deltas = points.map(() => 0);
   for (let i = 0; i < points.length; i += 1) {
     for (let j = i + 1; j < points.length; j += 1) {
@@ -193,6 +194,15 @@ function normalized(points: Point[], won: boolean): number[] {
       const transfer = clamp((a.raw - b.raw) * (won ? 112 : 100), -cap, cap);
       deltas[i]! += transfer;
       deltas[j]! -= transfer;
+      if (trace) {
+        // Decompose exactly the same capped transfer k*(a.raw - b.raw).
+        // Equal inputs cancel, with the slope at zero used for both parts.
+        const factor = (a.raw === b.raw ? (won ? 112 : 100) : transfer / (a.raw - b.raw)) / (points.length - 1);
+        trace[i]!.factor += factor;
+        trace[j]!.factor += factor;
+        trace[i]!.team -= factor * b.raw;
+        trace[j]!.team -= factor * a.raw;
+      }
     }
   }
   return deltas.map((d) => 100 + d / Math.max(1, points.length - 1));
@@ -411,7 +421,8 @@ export function scoreMatch(match: MatchSnapshot, options: ScoringOptions = {}): 
   ));
   const rated = rate(ours, theirs);
   const won = match.ourTeamId === match.winningTeamId;
-  const values = roundTeam(normalized(rated.map(point), won));
+  const trace = rated.map(() => ({ factor: 0, team: 0 }));
+  const values = roundTeam(normalized(rated.map(point), won, trace));
   const timeline = analyzeTimeline(
     new Set(match.players.map((p) => p.participantId)).size === match.players.length
       ? match : { ...match, timeline: null },
@@ -419,6 +430,8 @@ export function scoreMatch(match: MatchSnapshot, options: ScoringOptions = {}): 
   );
   const scores: PlayerScore[] = rated.map((p, i) => {
     const { assessment, dimensions } = p;
+    const { factor, team } = trace[i]!;
+    const rawBeforeCalibration = dimensions.reduce((sum, d) => sum + d.contribution, 0);
     const player = assessment.player;
     const isolatedDeathAtMs = timeline.isolatedDeathByParticipantId.get(player.participantId) ?? null;
     const positive = [...dimensions].filter((d) => d.contribution >= .008)
@@ -439,6 +452,10 @@ export function scoreMatch(match: MatchSnapshot, options: ScoringOptions = {}): 
       normalizedScore: values[i]!, absoluteScore: Math.round((50 + 50 * p.absolute[1]) * 10) / 10,
       evidenceCoverage: p.coverage,
       laneAdvantage: dimensions.reduce((sum, d) => sum + (d.laneAdvantage ?? 0) * d.weight, 0),
+      projection: {
+        pointsPerUnit: factor, pairWeight: PAIR_WEIGHT, teamPoints: team,
+        calibrationPoints: (p.raw[1] - rawBeforeCalibration) * factor,
+      },
       dimensions, reasons: reasons.length ? reasons : ['各维度接近分路基准'],
       hasImmunity: timeline.immuneParticipantIds.has(player.participantId), isolatedDeathAtMs,
     };

@@ -577,3 +577,37 @@ test('R2 P0-9 MVP 豁免局仅安全区无投票权队友未绑定时，仍正�
   assert.equal(createCalls(f).length, 1);
   assert.deepEqual(res.state.eligiblePlayerIds, ['p1']);
 });
+
+test('功过相抵投票卡同步免死与实付金额，免死队友仍须投出关键第四票', async () => {
+  for (const [enabled, all, amount, message] of [
+    [true, false, 2, /打野 高光免死，仍需投票，无需发包。.*3 人各发 2 元给 AD（共 6 元）/],
+    [false, false, 2, /4 人各发 2 元给 AD（共 8 元）/],
+    [true, true, 2, /四名队友均高光免死，通过后也无需发包/],
+    [true, false, 0, /安慰包额度为 0 元，通过后也无需发包/],
+  ] as const) {
+    const f = defaultFetch();
+    const vote = session(options({
+      request: { kind: 'unanimousVote', verdict: 'offset', subject: PLAYERS[3]! },
+      scored: {
+        scores: mockVerdictCard().scoreBoard!.map((player, i) => ({
+          ...player, ...PLAYERS[i]!, normalizedScore: i === 3 ? 120 : 95,
+          hasImmunity: i !== 3 && (all || i === 1),
+        })),
+        highlights: [],
+      },
+      highlightImmunity: enabled,
+      amounts: { lightYuan: 2, heavyYuan: 5, atonementYuan: 5, consolationPerPlayerYuan: amount },
+    }), f);
+    const started = await vote.start();
+    assert.deepEqual(started.state.eligiblePlayerIds, ['p0', 'p1', 'p2', 'p4']);
+    const card = cardOf(createCalls(f)[0]!);
+    assert.match(JSON.stringify(card), message);
+    assert.equal(JSON.stringify(card).includes(' / 免死'), enabled);
+    const approve = buttonsOf(card)[0]!;
+    assert.equal(approve.text.content, all || !amount ? '同意判定' : '同意发包');
+    for (const voter of ['p0', 'p2', 'p4']) {
+      assert.equal(vote.handleEvent(click(approve.value, MAP[voter]!), NOW + 1).state.phase, 'channel');
+    }
+    assert.equal(vote.handleEvent(click(approve.value, MAP.p1!), NOW + 2).state.decision?.kind, 'unanimousApproval');
+  }
+});

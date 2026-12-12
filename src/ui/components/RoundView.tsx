@@ -1,7 +1,12 @@
-import { useId, useState, type CSSProperties, type ReactNode } from 'react';
+import { useId, useState, type ReactNode } from 'react';
+import { explainScore, signed } from '../../scoring/explain';
+import { resolveArbitration } from '../../billing';
+import { wechatBallot } from '../../notifier/wechat';
+import { ScoreDetails, tone } from './ScoreDetails';
+import { CopyText } from './CopyText';
 import { resolveTeamRoles } from '../../scoring/roles';
 import { championName } from '../../scoring/archetypes';
-import { championLabel, ROLES, type ArbitrationDecision, type MatchSnapshot, type PlayerScore, type Role, type ScoreDimension, type ScoredMatch, type VerdictCard } from '../../shared';
+import { championLabel, ROLES, type ArbitrationDecision, type MatchSnapshot, type PlayerScore, type Role, type ScoredMatch, type VerdictCard } from '../../shared';
 import type { BillingDraft } from '../../billing';
 import type { VotingState } from '../../notifier';
 import { scoreBand } from '../mock/adapter';
@@ -32,7 +37,7 @@ export function VerdictSummary({ card, preview, children }: { card: VerdictCard;
     {card.evidenceNotice && !card.evidenceNotice.includes('分路待确认') && <p className="muted">{card.evidenceNotice}</p>}
     {card.payments.length > 0 && <ul className="payment-list">
       {card.payments.map((pay) => <li key={pay.payer.playerId}>
-        <strong>{pay.payer.displayName} 发</strong><b>¥{pay.amountYuan} · {pay.packetCount} 包</b>
+        <strong>{pay.payer.displayName} {preview ? '模拟发' : '发'}</strong><b>共 ¥{pay.amountYuan} · {pay.packetCount} 个包</b>
         <span>限 {pay.eligibleRecipients.map((p) => p.displayName).join('、')} 抢</span>
       </li>)}
     </ul>}
@@ -73,6 +78,8 @@ export function ArbitrationCard({ round, allowHost, vote, onDecide }: {
   if (!request) return null;
   const isExemption = request.kind === 'exemption';
   const time = formatArbitrationClock(round.secondsLeft);
+  const proposal = resolveArbitration(round.draft, { kind: isExemption ? 'useDefault' : 'unanimousApproval' });
+  const proposedAmount = (id: string) => proposal.payments.find(p => p.payer.playerId === id)?.amountYuan ?? 0;
   return <section className="card arbitration" aria-label={'第 ' + round.index + ' 局仲裁'}>
     <div className="spread">
       <span className="pill amber">第 {round.index} 局仲裁中</span><b className="clock">{time}</b>
@@ -82,12 +89,20 @@ export function ArbitrationCard({ round, allowHost, vote, onDecide }: {
       request.subject.displayName + (request.verdict === 'atonement' ? ' 需要发赎罪包吗？' : ' 可以收安慰包吗？')}</h1>
     <p role="status">{vote?.phase === 'channel'
       ? '群里正在投票 · 已投 ' + vote.votes.length + '/' + (isExemption ? 1 : 4)
-      : allowHost ? '请根据队友意见代点。' : '正在连接群投票…'}</p>
+      : allowHost ? '复制到微信群征求意见，再按回复确认。' : '正在连接群投票…'}</p>
+    <div className="proposal">
+      <p>{isExemption ? '不豁免或超时' : '其余 4 人全票通过'} · ¥{proposal.totalPoolYuan}
+        {!isExemption && '　未全票或超时 · ¥0'}</p>
+      {proposal.payments.map(p => <p key={p.payer.playerId} className="fine-print">
+        {p.payer.displayName} 发 ¥{p.amountYuan}（{p.packetCount} 个包） → {p.eligibleRecipients.map(r => r.displayName).join('、')}</p>)}
+      {allowHost && <div className="actions"><CopyText label="复制微信投票" deadlineMs={round.draft.deadlineMs ?? undefined} text={wechatBallot(round.draft, round.index)} /></div>}
+    </div>
     {isExemption && <label className="simulation"><span>选择豁免的队友</span>
       <select disabled={!allowHost} value={candidate} onChange={(event) => setCandidate(event.target.value)}>
-        <option value="">请选择</option>{request.candidates.map((p) => <option key={p.playerId} value={p.playerId}>{p.displayName}</option>)}
+        <option value="">请选择</option>{request.candidates.map((p) => <option key={p.playerId} value={p.playerId}>{p.displayName} · 减 ¥{proposedAmount(p.playerId)}</option>)}
       </select>
     </label>}
+    {isExemption && candidate && <p className="fine-print">豁免后奖池 ¥{proposal.totalPoolYuan - proposedAmount(candidate)}，其他人不用补差价。</p>}
     <div className="actions">
       <button className="btn primary" disabled={!allowHost || (isExemption && !candidate)}
         onClick={() => onDecide(isExemption ? { kind: 'exemptPlayer', playerId: candidate } : { kind: 'unanimousApproval' })}>
@@ -98,18 +113,10 @@ export function ArbitrationCard({ round, allowHost, vote, onDecide }: {
   </section>;
 }
 
-const evidenceLabels: Record<ScoreDimension['evidence'], string> = {
-  paired: '双方结算数据', absolute: '个人结算数据', missing: '己方缺项',
-  opponentMissing: '对位缺项', differentBasis: '个人数据 · 对位口径不同', structural: '本场数据源未提供',
-};
-function metricValue(value: number | null, lowerBound?: boolean) {
-  return value === null ? '未提供' : (lowerBound ? '至少 ' : '') + Number(value.toFixed(1));
-}
-
-export function ScoreBoard({ scored, snapshot, overrides, onOverride, previousScores }: {
+export function ScoreBoard({ scored, snapshot, overrides, onOverride, previousScores, card, preview, context = '单局评分' }: {
   scored: ScoredMatch; snapshot?: MatchSnapshot; overrides?: Partial<Record<string, Role>>;
   onOverride?: (value: Partial<Record<string, Role>>) => void;
-  previousScores?: PlayerScore[];
+  previousScores?: PlayerScore[]; card?: VerdictCard; preview?: boolean; context?: string;
 }) {
   const [open, setOpen] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
@@ -120,11 +127,11 @@ export function ScoreBoard({ scored, snapshot, overrides, onOverride, previousSc
 
   return <section className="card scores" aria-label="五人公平评分">
     <div className="spread">
-      <h2>五人公平评分</h2>
+      <h2>五人公平评分 <small>队内均分 100</small></h2>
       {canEdit && <button className="btn small secondary" aria-controls={labelId} aria-expanded={editing}
         onClick={() => setEditing(!editing)}>{editing ? '收起分路校正' : '校正分路试算'}</button>}
     </div>
-    {scored.billingEligibility?.roleConflict && <p className="banner amber role-warning" role="status">分路待确认 · 可核对两队位置后重算红包</p>}
+    {scored.billingEligibility?.roleConflict && <p className="banner amber role-warning" role="status">分路待确认 · 当前仅为估分{canEdit ? '，校正两队位置后重算' : '，本局免单'}</p>}
     {editing && snapshot && onOverride && <div className="role-editor" id={labelId}>
       {[snapshot.ourTeamId, 300 - snapshot.ourTeamId].map((team) => {
         const players = snapshot.players.filter((p) => p.teamId === team);
@@ -151,6 +158,14 @@ export function ScoreBoard({ scored, snapshot, overrides, onOverride, previousSc
         const band = scoreBand(player.normalizedScore);
         const previous = previousScores?.find((score) => score.playerId === player.playerId);
         const expanded = open === player.playerId;
+        const e = explainScore(player);
+        const pay = card?.payments.find(p => p.payer.playerId === player.playerId);
+        const status = card?.evidenceNotice ? '仅供复盘'
+          : card?.exemptedPlayer?.playerId === player.playerId ? 'MVP 豁免'
+          : pay ? (preview ? '模拟 ¥' : '应发 ¥') + pay.amountYuan
+          : card?.payments.some(p => p.eligibleRecipients.some(r => r.playerId === player.playerId)) ? preview ? '模拟可抢' : '可抢红包'
+          : '';
+        const stat = snapshot?.players.find(p => p.playerId === player.playerId)?.stats;
         const detailId = labelId + '-player-' + i;
         return <div className={'score-row score-' + (player.roleKnown === false ? 'safe' : band.tone)} key={player.playerId}>
           <button className="score-toggle" type="button" aria-expanded={expanded} aria-controls={detailId}
@@ -159,25 +174,24 @@ export function ScoreBoard({ scored, snapshot, overrides, onOverride, previousSc
             <span className="player-copy">
               <span className="player-heading"><strong>{player.displayName}</strong>
                 {player.champion && <span>{championLabel(player.champion)}</span>}{player.archetype && <span className="specialty">{player.archetype}</span>}</span>
-              <span className="reason">{player.reasons?.slice(0, 2).join(' · ') || '查看本局表现'}</span>
+              {stat && !stat.missingKda?.length && <span className="kda" aria-label="击杀 / 阵亡 / 助攻">{stat.kills} / {stat.deaths} / {stat.assists}</span>}
+              {e?.main.length ? <span className="impacts">{e.main.map(item => <span className={tone(item.tenths)} key={item.key}>
+                {item.label} <b>{signed(item.tenths)}</b></span>)}</span> : <span className="reason">{player.roleKnown === false
+                ? '待确认分路后查看加扣分' : player.reasons?.slice(0, 2).join(' · ') || '查看本局表现'}</span>}
+              {player.isolatedDeathAtMs !== null && <span className="reason">{player.reasons?.find(r => r.includes('脱节')) ?? '终局孤身脱节'}</span>}
             </span>
             <span className="score-readout">
               <b>{player.normalizedScore.toFixed(1)}</b>
               {previous && <span>旧版 {previous.normalizedScore.toFixed(1)}</span>}
-              <span>{player.roleKnown === false ? '分路待确认' : player.hasImmunity ? '高光免死' : band.label}</span>
-              <span className="score-track"><i style={{ '--score': Math.min(1, Math.max(0, player.normalizedScore / 155)) } as CSSProperties} /></span>
+              <span>{player.roleKnown === false ? '分路待确认' : status || band.label}</span>
+              {player.hasImmunity && <span className="gain">高光免死</span>}
             </span>
             <span className="chevron" aria-hidden="true">⌄</span>
           </button>
           <div className={'score-detail ' + (expanded ? 'expanded' : '')} id={detailId} aria-hidden={!expanded} inert={!expanded}>
             <div>
-              {player.dimensions?.length ? <dl className="metrics">
-                {player.dimensions.map((dimension) => <div key={dimension.key}>
-                  <dt><strong>{dimension.label}</strong><span>{(dimension.weight * 100).toFixed(1)}% 权重</span></dt>
-                  <dd><span>我方 {metricValue(dimension.ourValue, dimension.ourValueIsLowerBound)} / 对位 {metricValue(dimension.enemyValue, dimension.enemyValueIsLowerBound)} {dimension.unit}</span>
-                    <span>{evidenceLabels[dimension.evidence]} · {dimension.contribution > 0 ? '+' : ''}{(dimension.contribution * 100).toFixed(1)} 表现贡献</span></dd>
-                </div>)}
-              </dl> : <p className="muted">当前仅提供分数和简评。</p>}
+              {e ? <ScoreDetails player={player} explanation={e} context={context} />
+                : <p className="muted">{player.roleKnown === false ? '双方分路未核实，不按默认位置解释表现。' : '这份记录只有分数和简评。'}</p>}
             </div>
           </div>
         </div>;

@@ -21,10 +21,29 @@ export interface SummarizeNightLedgerInput {
   displayNameByIdentity?: Record<string, string>;
 }
 
+/** 应发减去已登记到账。允许先分享缺项战报，超额或填齐后仍有差额则必须核对。 */
+export function reconcileReceipts(ledger: Pick<NightLedger, 'totalPaidYuan' | 'players'>) {
+  const paidFen = ledger.totalPaidYuan * 100;
+  let receivedFen = 0;
+  let reported = 0;
+  let invalid = !Number.isSafeInteger(paidFen) || paidFen < 0;
+  for (const { receivedFen: amount } of ledger.players) {
+    if (amount === null) continue;
+    reported++;
+    receivedFen += amount;
+    if (!Number.isSafeInteger(amount) || amount < 0 || !Number.isSafeInteger(receivedFen)) invalid = true;
+  }
+  const missing = ledger.players.length - reported;
+  const complete = reported > 0 && missing === 0;
+  const differenceFen = paidFen - receivedFen;
+  const blocked = invalid || differenceFen < 0 || (complete && differenceFen !== 0);
+  return { paidFen, receivedFen, reported, missing, complete, differenceFen, invalid, blocked };
+}
+
 /**
  * 汇总当晚所有已锁定判决书，生成收队总账单 NightLedger。
  * - 支持一人多号归并（同一 KOOK 成员的大号/小号合并计入同一行）。
- * - 只有全员均已上报实际到账且最大值 > 0 时才评选 biggestWinners（支持并列）；
+ * - 只有全员均已上报实际到账、合计与累计应发一致且最大值 > 0 时才评选 biggestWinners（支持并列）；
  *   未上报或部分缺失时 biggestWinners 为空数组，绝不虚构最大赢家。
  */
 export function summarizeNightLedger(input: SummarizeNightLedgerInput): NightLedger {
@@ -37,7 +56,7 @@ export function summarizeNightLedger(input: SummarizeNightLedgerInput): NightLed
     displayNameByIdentity = {},
   } = input;
 
-  const canonicalKey = (playerId: string): string => identityByPlayerId[playerId] ?? playerId;
+  const canonicalKey = (playerId: string): string => Object.hasOwn(identityByPlayerId, playerId) ? identityByPlayerId[playerId]! : playerId;
 
   const memberOrder: string[] = [];
   const memberByKey = new Map<string, NightLedgerPlayer>();
@@ -48,7 +67,7 @@ export function summarizeNightLedger(input: SummarizeNightLedgerInput): NightLed
     if (existing) return existing;
     const entry: NightLedgerPlayer = {
       playerId: key,
-      displayName: displayNameByIdentity[key] ?? ref.displayName,
+      displayName: Object.hasOwn(displayNameByIdentity, key) ? displayNameByIdentity[key]! : ref.displayName,
       paidYuan: 0,
       receivedFen: null,
     };
@@ -81,25 +100,31 @@ export function summarizeNightLedger(input: SummarizeNightLedgerInput): NightLed
   }
 
   // 汇总实际到账（支持按原 playerId 或归并后的 key 上报）
+  const invalidMembers = new Set<string>();
   for (const [rawId, fen] of Object.entries(receiptsFenByPlayerId)) {
     if (fen === null || fen === undefined) continue;
     const key = canonicalKey(rawId);
     const member = memberByKey.get(key);
-    if (!member) continue;
-    const normalizedFen = Math.max(0, Math.round(fen));
-    member.receivedFen = (member.receivedFen ?? 0) + normalizedFen;
+    if (!member || invalidMembers.has(key)) continue;
+    const sum = (member.receivedFen ?? 0) + fen;
+    if (!Number.isSafeInteger(fen) || fen < 0 || !Number.isSafeInteger(sum)) {
+      // 归并中任一笔无效，该队友整行待补，避免把残缺合计当成真实到账。
+      invalidMembers.add(key);
+      member.receivedFen = null;
+      continue;
+    }
+    member.receivedFen = sum;
   }
 
   const ledgerPlayers = memberOrder.map((key) => memberByKey.get(key)!);
 
-  const allReceiptsKnown =
-    ledgerPlayers.length > 0 && ledgerPlayers.every((player) => player.receivedFen !== null);
-  const maxReceivedFen = allReceiptsKnown
+  const { complete, blocked } = reconcileReceipts({ totalPaidYuan, players: ledgerPlayers });
+  const maxReceivedFen = complete && !blocked
     ? Math.max(0, ...ledgerPlayers.map((player) => player.receivedFen ?? 0))
     : 0;
 
   const biggestWinners: MatchPlayerRef[] =
-    allReceiptsKnown && maxReceivedFen > 0
+    maxReceivedFen > 0
       ? ledgerPlayers
           .filter((player) => player.receivedFen === maxReceivedFen)
           .map(({ playerId, displayName }) => ({ playerId, displayName }))

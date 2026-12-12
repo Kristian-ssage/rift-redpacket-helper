@@ -1,3 +1,18 @@
+import type { MatchPlayerRef, PlayerScore } from './settlement';
+
+const ROLES = { TOP: '上单', JUNGLE: '打野', MIDDLE: '中单', BOTTOM: 'AD', UTILITY: '辅助' };
+
+/** Voting, payment and ledger references need a name even away from the score row. */
+export function distinguishPlayer(player: MatchPlayerRef, team: MatchPlayerRef[]) {
+  const name = playerDisplayName(player.displayName);
+  const same = team.filter(p => playerDisplayName(p.displayName) === name);
+  if (same.length < 2) return name;
+  const prefix = (p: Partial<PlayerScore>) => p.roleKnown !== false && p.role ? ROLES[p.role] : '';
+  const label = prefix(player);
+  return label && same.filter(p => prefix(p) === label).length === 1 ? label + ' ' + name
+    : '#' + (same.findIndex(p => p.playerId === player.playerId) + 1) + ' ' + name;
+}
+
 /** Limit the displayed label without changing the identity used for settlement. */
 export function playerDisplayName(name: string): string {
   const flat = name.replace(/[\r\n\t]+/g, ' ').trim();
@@ -6,6 +21,7 @@ export function playerDisplayName(name: string): string {
 }
 
 const CHAMPION_LABELS: Record<string, string> = {
+  Ornn: '奥恩', Vi: '蔚', Ahri: '阿狸', Jinx: '金克丝', Leona: '蕾欧娜',
   Sett: '腕豪', Jayce: '杰斯', Anivia: '冰鸟', Jhin: '烬', Xerath: '泽拉斯',
   Darius: '诺手', 'Lee Sin': '盲僧', Akali: '阿卡丽', Samira: '莎弥拉', Pantheon: '潘森',
   Briar: '贝蕾亚', Seraphine: '萨勒芬妮', Kennen: '凯南', 'Jarvan IV': '皇子',

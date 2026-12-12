@@ -1,4 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { reconcileReceipts } from '../billing/ledger';
+import { wechatReport } from '../notifier/wechat';
+import { scoringExample } from './mock/example';
 import { evaluateMatch, resolveArbitration } from '../billing';
 import { createReadOnlyCollector, type GameflowPhase, type ReadOnlyMatchCollector, type RecentMatchSummary } from '../lcu';
 import type { OpeningClaimSession, VotingSession, VotingState } from '../notifier';
@@ -25,6 +28,7 @@ const NAV = [
 ] as const;
 type Tab = (typeof NAV)[number]['id'];
 type Selection = { kind: 'current' } | { kind: 'locked'; index: number } | { kind: 'replay' | 'scenario'; id: string };
+const EXAMPLE = scoringExample();
 const CURRENT: Selection = { kind: 'current' };
 const DEFAULT_DECISION: ArbitrationDecision = { kind: 'useDefault' };
 const IN_GAME = ['InProgress', 'GameStart', 'Reconnect'];
@@ -279,7 +283,7 @@ export function App() {
         if (settleRes.status === 'updated' || settleRes.status === 'already_updated') {
           const clip = createRuntimeClipboard();
           if (round.lockedConfig.copyToClipboard && clip?.available) {
-            await clip.copy(verdictToPlainText(card));
+            await clip.copy(wechatReport(card, { round: index }));
           }
           reportDelivery('已在 KOOK 原投票卡更新最终判决。');
           return;
@@ -296,15 +300,15 @@ export function App() {
       }
 
       const res = await lockedNotifier.notifyVerdict(card, {
-        copyToClipboard: round.lockedConfig.copyToClipboard, userIdsByPlayerId: round.lockedConfig.kook?.userIdsByPlayerId,
+        copyToClipboard: round.lockedConfig.copyToClipboard, wechatRound: index, userIdsByPlayerId: round.lockedConfig.kook?.userIdsByPlayerId,
       });
       const text =
         res.send.status === 'delivered'
           ? '已发送到 KOOK。'
           : res.send.status === 'disabled'
             ? res.clipboard.status === 'copied'
-              ? '已自动复制锁单战报。'
-              : ''
+              ? '已复制微信战报，粘贴到群里即可。'
+              : res.clipboard.status === 'skipped' ? '' : '未能自动复制，请打开战报预览手动复制。'
             : 'KOOK 发送未确认，可复制战报发群。';
       reportDelivery(text);
     };
@@ -687,20 +691,27 @@ export function App() {
   const oldPreview = useMemo(() => replay && config.scoringVersion === 'v1' ? processMatchSnapshot({
     snapshot: replay.snapshot, config, mode: 'replay', consecutiveLossesBefore: 0,
   }) : undefined, [replay, config]);
-  const scenario = selection.kind === 'scenario' ? effectiveScenario(findScenario(selection.id), config.features) : null;
+  const isExample = selection.kind === 'scenario' && selection.id === 'panel-example';
+  const exampleResult = useMemo(() => isExample ? processMatchSnapshot({
+    snapshot: EXAMPLE, mode: 'replay', config: { ...config, scoringVersion: 'v2' }, consecutiveLossesBefore: 0, nowMs: 0,
+  }) : null, [isExample, config]);
+  const scenario = !isExample && selection.kind === 'scenario' ? effectiveScenario(findScenario(selection.id), config.features) : null;
   const scenarioDraft = scenario && evaluateMatch({
     matchId: 'example-' + scenario.id, config, scored: buildScoredMatch(scenario, config.features),
     won: scenario.won, consecutiveLossesBefore: scenario.id === 'fuse' ? 2 : 0, nowMs: 0,
   });
-  const previewDraft = scenarioDraft || (previewResult && previewResult.ok ? previewResult.replayDraft : undefined);
+  const previewDraft = scenarioDraft || (exampleResult?.ok && exampleResult.replayDraft) || (previewResult && previewResult.ok ? previewResult.replayDraft : undefined);
   const previewKey = previewDraft?.matchId ?? '';
   const decision = simulation?.key === previewKey ? simulation.decision : DEFAULT_DECISION;
   const card = previewDraft ? resolveArbitration(previewDraft, decision, { nowMs: 0 }) :
     selectedRecord?.card ?? (selection.kind === 'current' ? round?.card : null);
   const scored = previewDraft?.scored ?? selectedRecord?.scored ?? (selection.kind === 'current' ? round?.scored : undefined);
-  const snapshot = replay?.snapshot ?? selectedRecord?.snapshot ?? (selection.kind === 'current' ? round?.snapshot : undefined);
-  const previewMode = scenario ? 'scenario' : replay ? 'replay' : undefined;
+  const snapshot = isExample ? EXAMPLE : replay?.snapshot ?? selectedRecord?.snapshot ?? (selection.kind === 'current' ? round?.snapshot : undefined);
+  const previewMode = scenario || isExample ? 'scenario' : replay ? 'replay' : undefined;
   const canSupplement = !pending && !hasOverrides && replay && canSupplementLiveMatch(replay.snapshot, supplementContext());
+  const roundNumber = previewMode ? undefined : selectedRecord?.index ?? round?.index;
+  const viewedId = previewMode ? previewMode + '-' + previewKey : 'official-' + roundNumber;
+  const groupText = card ? wechatReport(card, { mode: previewMode, round: roundNumber }) : '';
   const plainText = card ? verdictToPlainText(card, { mode: previewMode }) : '';
   const officialPlayers = Array.from(new Map(rounds.flatMap((r) => r.scored.scores).map((p) => [p.playerId, p])).values());
   const ledger = buildSessionNightLedger({
@@ -714,9 +725,11 @@ export function App() {
   const dark = theme === 'dark' || (theme === 'system' && systemDark);
 
   async function shareLedger() {
+    if (isRoundArbitrating(currentRoundRef.current)) return '本局尚未锁定，请等仲裁结束。';
+    if (reconcileReceipts(ledger).blocked) return '请先核对已填的到账金额。';
     if (!config.kook) {
       const copied = await createRuntimeClipboard()?.copy(nightLedgerToPlainText(ledger));
-      return copied ? '已复制收队总账单。' : '剪贴板暂不可用，请重试。';
+      return copied ? '已复制收队总账单。' : '剪贴板暂不可用，请展开下方战报手动复制。';
     }
     const delivered = await notifier.notifyNightLedger(ledger, { copyToClipboard: config.copyToClipboard });
     if (delivered.send.status === 'delivered') return '收队总账单已发送到 KOOK。';
@@ -738,7 +751,7 @@ export function App() {
         </button>
         <nav className="segments" aria-label="主导航" style={{ '--tab': NAV.findIndex((item) => item.id === tab) } as CSSProperties}>
           {NAV.map((item) => <button key={item.id} aria-current={tab === item.id ? 'page' : undefined}
-            onClick={() => setTab(item.id)}>{item.label}{item.id === 'ledger' && rounds.length > 0 && <span className="nav-count">{rounds.length}</span>}</button>)}
+            onClick={() => { setTab(item.id); window.scrollTo({ top: 0, behavior: 'instant' }); }}>{item.label}{item.id === 'ledger' && rounds.length > 0 && <span className="nav-count">{rounds.length}</span>}</button>)}
         </nav>
         <div className="top-actions">
           {nativeMode && <button className="btn small quiet connect" disabled={connecting} onClick={() => void toggleWatcher()}>
@@ -774,7 +787,7 @@ export function App() {
         {!card && !currentPending ? <DropArea className="card welcome" onFiles={(files) => void importFiles(files)}>
           <div className="hero-mark brand-mark" aria-hidden="true" />
           <h1 tabIndex={-1}>今晚有吗</h1>
-          <p>打完自动算五路公平分，谁发红包一目了然</p>
+          <p>看五路加扣分，一键复制微信战报</p>
           <AmountBar amounts={config.amounts} disabled={pending} editing={editAmounts && !pending} onApply={applyAmounts}
             onToggle={() => setEditAmounts(!editAmounts)} />
           {nativeMode ? <>
@@ -784,18 +797,20 @@ export function App() {
             <div className="actions centered">
               <button className="btn secondary" onClick={() => { setDrawer(true); void loadRecentHistory(); }}>查看最近战绩</button>
               <button className="btn quiet" onClick={() => fileInput.current?.click()}>导入战绩文件</button>
+              <button className="btn quiet" onClick={() => selectRound({ kind: 'scenario', id: 'panel-example' })}>看个示例局</button>
             </div>
           </> : <div className="actions centered">
             <button className="btn primary launch" onClick={() => fileInput.current?.click()}>导入战绩文件试算</button>
-            <button className="btn secondary" onClick={() => selectRound({ kind: 'scenario', id: 'carry' })}>看个示例局</button>
+            <button className="btn secondary" onClick={() => selectRound({ kind: 'scenario', id: 'panel-example' })}>看个示例局</button>
           </div>}
           <small className="drop-hint">也可以拖入一份或多份战绩文件</small>
         </DropArea> : <>
           {!currentPending && <AmountBar amounts={config.amounts} editing={editAmounts && !pending} disabled={pending}
             onToggle={() => setEditAmounts(!editAmounts)} onApply={applyAmounts} />}
-          <div className="round-stack" key={previewKey || selectedRecord?.card.matchId || round?.draft.matchId}>
-            {previewMode && <div className="banner blue spread">
-              <span>离线试算 · 仅供查看分值与红包模拟，不计入今晚账单也不会发群</span>
+          <div className="round-stack" key={viewedId}>
+            {previewMode && <div className="banner blue spread preview-banner">
+              <span>{previewMode === 'scenario' ? '示例局' : '离线试算'} · 不计入今晚账单，不用发包</span>
+              <button className="btn quiet small" onClick={() => selectRound(CURRENT)}>返回当前对局</button>
               {canSupplement && replay && <button className="btn small secondary" onClick={() => {
                 if (canSupplementLiveMatch(replay.snapshot, supplementContext()) && !isRoundArbitrating(currentRoundRef.current)) {
                   acceptLive(replay.snapshot, '本晚补录');
@@ -803,16 +818,21 @@ export function App() {
                 }
               }}>补录计入今晚</button>}
             </div>}
+            <div className="round-verdict">
             {currentPending && round && <ArbitrationCard round={round} vote={votingState} allowHost={hostCanDecide(votingSessionRef.current)} onDecide={decide} />}
             {card && <>
               <VerdictSummary card={card} preview={Boolean(previewMode)}>
                 {previewDraft && <SimulationControls draft={previewDraft} decision={decision}
                   onChange={(next) => setSimulation({ key: previewKey, decision: next })} />}
               </VerdictSummary>
-              <RoundActions key={card.matchId} text={plainText} snapshot={snapshot} desktop={nativeMode} />
+              <RoundActions key={card.matchId} text={plainText} wechat={groupText} preview={Boolean(previewMode)}
+                snapshot={isExample ? undefined : snapshot} desktop={nativeMode} />
               {selection.kind === 'current' && round && deliveryNotes[round.index] && <p className="fine-print delivery">{deliveryNotes[round.index]}</p>}
             </>}
-            {scored && <ScoreBoard scored={scored} snapshot={snapshot} overrides={roleOverrides}
+            </div>
+            {scored && <ScoreBoard preview={Boolean(previewMode)} scored={scored} snapshot={snapshot} overrides={roleOverrides} card={card ?? undefined}
+              context={(previewMode ? '模拟复盘 · 不发包' : '第' + roundNumber + '局' + (currentPending ? ' · 待定' : '')) +
+                (scored.billingEligibility?.eligible === false ? ' · 仅供参考' : '')}
               previousScores={oldPreview?.ok ? oldPreview.scored.scores : undefined}
               onOverride={replay ? (value) => {
                 setSimulation(null);
@@ -828,7 +848,8 @@ export function App() {
             {String(item.index).padStart(2, '0')} {item.card.won ? '胜' : '负'} ¥{item.card.totalPoolYuan}
           </button>)}
           {previews.map((entry, i) => {
-            const result = entry.result.ok ? entry.result.draft.lockedCard : null;
+            const result = replay?.snapshot.matchId === entry.snapshot.matchId ? card
+              : entry.result.ok ? entry.result.draft.lockedCard : null;
             return <button className="btn secondary small" key={entry.snapshot.matchId}
               aria-pressed={replay?.snapshot.matchId === entry.snapshot.matchId}
               onClick={() => selectRound({ kind: 'replay', id: entry.snapshot.matchId })}>
@@ -838,7 +859,7 @@ export function App() {
           })}
         </nav>}
       </>}
-      {tab === 'ledger' && <NightBill key={sessionId} ledger={ledger} count={rounds.length} connected={Boolean(config.kook)} locked={pending}
+      {tab === 'ledger' && <NightBill key={sessionId} ledger={ledger} reportText={nightLedgerToPlainText(ledger)} count={rounds.length} connected={Boolean(config.kook)} locked={pending}
         onBack={() => selectRound(CURRENT)} onReceipt={(id, fen) => setReceipts((previous) =>
           updateReceiptForIdentity(previous, id, fen, officialPlayers, kookPrefs.bindings))}
         onShare={shareLedger} onReset={resetTonight} />}

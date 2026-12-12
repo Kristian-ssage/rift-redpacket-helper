@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import sample from '../shared/mock-match.json';
+import { scoreMatch } from '../scoring';
 import {
   AppConfigSchema,
   ROLES,
   type MatchPlayerRef,
+  type MatchSnapshot,
   type PlayerScore,
   type ScoredMatch,
 } from '../shared';
@@ -338,4 +341,55 @@ test('证据不足先锁 0 元复盘卡并保留评分，最终卡无法用仲�
   assert.equal(draft.lockedCard?.evidenceNotice, '分路证据冲突');
   assert.equal(draft.lockedCard?.scoreBoard?.length, 5);
   assert.equal(resolveArbitration(draft, { kind: 'unanimousApproval' }).totalPoolYuan, 0);
+});
+
+test('功过相抵：时间轴落后抢龙免付，保留四票，其他人不补差，关闭免死后恢复四人付款', () => {
+  const rated = scoreMatch(structuredClone(sample) as MatchSnapshot, { version: 'v2' });
+  const jungle = rated.scores.find((p) => p.role === 'JUNGLE')!;
+  assert.ok(jungle.hasImmunity);
+  const scored = {
+    highlights: rated.highlights,
+    scores: rated.scores.map((player) => ({
+      ...player, normalizedScore: player.role === 'MIDDLE' ? 120 : 95,
+      isolatedDeathAtMs: player.role === 'MIDDLE' ? 1_880_000 : null,
+    })),
+  };
+  for (const highlightImmunity of [true, false]) {
+    const draft = evaluateMatch({
+      matchId: 'steal', won: false, scored, consecutiveLossesBefore: 0, nowMs: 0,
+      config: {
+        features: { ...defaultConfig.features, highlightImmunity },
+        amounts: { ...defaultConfig.amounts, consolationPerPlayerYuan: 2 },
+      },
+    });
+    assert.equal(draft.kind, 'offset');
+    assert.equal(draft.request?.kind, 'unanimousVote');
+    const card = resolveArbitration(draft, { kind: 'unanimousApproval' }, { nowMs: 50 });
+    assert.equal(card.totalPoolYuan, highlightImmunity ? 6 : 8);
+    assert.equal(card.scoreBoard?.find((p) => p.playerId === jungle.playerId)?.hasImmunity, highlightImmunity);
+    assert.equal(card.highlights.some((h) => h.description.includes('触发高光免死金牌')), highlightImmunity);
+    assert.ok(card.highlights.some((h) => h.description.includes('抢下大龙')));
+    assert.equal(jungle.hasImmunity, true);
+    assert.equal(card.payments.some((p) => p.payer.playerId === jungle.playerId), !highlightImmunity);
+    assert.ok(card.payments.every((p) => p.amountYuan === 2 && p.eligibleRecipients[0]?.playerId === draft.subject?.playerId));
+    assert.match(card.summary, highlightImmunity ? /1 人高光免死，3 人各发 2 元/ : /4 人各发 2 元/);
+    assert.equal(resolveArbitration(draft, { kind: 'unanimousApproval' }, { nowMs: ARBITRATION_TIMEOUT_MS }).totalPoolYuan, 0);
+  }
+});
+
+test('功过相抵：四人全免或安慰包为零，表决通过也不生成付款指令', () => {
+  for (const amount of [0, 1]) {
+    const scored = makeScored([120, 95, 95, 95, 95]);
+    scored.scores[0]!.isolatedDeathAtMs = 1_880_000;
+    for (const player of scored.scores.slice(1)) player.hasImmunity = amount > 0;
+    const draft = evaluateMatch({
+      matchId: 'zero', won: false, scored, consecutiveLossesBefore: 0, nowMs: 0,
+      config: { ...defaultConfig, amounts: { ...defaultConfig.amounts, consolationPerPlayerYuan: amount } },
+    });
+    assert.equal(draft.request?.kind, 'unanimousVote');
+    const card = resolveArbitration(draft, { kind: 'unanimousApproval' }, { nowMs: 50 });
+    assert.equal(card.totalPoolYuan, 0);
+    assert.deepEqual(card.payments, []);
+    assert.match(card.summary, amount ? /均高光免死/ : /额度为 0 元/);
+  }
 });

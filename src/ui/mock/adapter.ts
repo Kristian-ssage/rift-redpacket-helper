@@ -180,7 +180,7 @@ export function effectiveScenario(scenario: DemoScenario, features: DemoFeatures
 }
 
 export function scoreBand(score: number): { label: string; tone: 'up' | 'safe' | 'light' | 'heavy' } {
-  if (score > 115) return { label: '大腿 · 收款组', tone: 'up' };
+  if (score > 115) return { label: '大腿', tone: 'up' };
   if (score >= 85) return { label: '安全区', tone: 'safe' };
   if (score >= 70) return { label: '微躺', tone: 'light' };
   return { label: '突破口', tone: 'heavy' };

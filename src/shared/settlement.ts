@@ -15,6 +15,8 @@ export interface ScoreDimension {
   laneAdvantage: number | null;
   contribution: number;
   ourValue: number | null;
+  /** Personal baseline expressed in display units, only when a conversion exists. */
+  referenceValue?: number | null;
   ourValueIsLowerBound?: boolean;
   enemyValue: number | null;
   enemyValueIsLowerBound?: boolean;
@@ -34,6 +36,13 @@ export interface PlayerScore extends MatchPlayerRef {
   laneAdvantage?: number;
   evidenceCoverage?: number;
   dimensions?: ScoreDimension[];
+  /** Actual V2 transfer coefficients for this match. Absent on legacy and scripted cards. */
+  projection?: {
+    pointsPerUnit: number;
+    pairWeight: number;
+    calibrationPoints: number;
+    teamPoints: number;
+  };
   reasons?: string[];
   roleKnown?: boolean;
 }

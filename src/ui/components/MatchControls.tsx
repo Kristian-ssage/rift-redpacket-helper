@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type DragEvent, type ReactNode } from 'react';
 import type { MatchSnapshot } from '../../shared';
 import { createMatchExport, saveMatchExport } from '../runtime/match-files';
+import { CopyText } from './CopyText';
 import { createRuntimeClipboard } from '../runtime/session';
 
 export function DropArea({ className, onFiles, children }: {
@@ -54,25 +55,15 @@ export function MatchDrawer({ open, onClose, children }: {
   </dialog>;
 }
 
-export function RoundActions({ text, snapshot, desktop }: { text: string; snapshot?: MatchSnapshot; desktop: boolean }) {
+export function RoundActions({ text, wechat, preview, snapshot, desktop }: {
+  text: string; wechat?: string; preview?: boolean; snapshot?: MatchSnapshot; desktop: boolean;
+}) {
   const [showText, setShowText] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [full, setFull] = useState(false);
   const [status, setStatus] = useState<'idle' | 'saving' | 'saved' | 'download' | 'failed'>('idle');
   const [toast, setToast] = useState<{ message: string; path?: string; content?: string } | null>(null);
   const [manualCopy, setManualCopy] = useState('');
   const [toastCopy, setToastCopy] = useState('');
-  const hold = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => () => { if (hold.current) clearTimeout(hold.current); }, []);
-  async function copyReport() {
-    if (await createRuntimeClipboard()?.copy(text)) {
-      setCopied(true);
-      if (hold.current) clearTimeout(hold.current);
-      hold.current = setTimeout(() => setCopied(false), 1800);
-    } else {
-      setShowText(true);
-      setToast({ message: '剪贴板暂不可用，可手动复制已展开的战报。' });
-    }
-  }
   async function save() {
     if (!snapshot || status === 'saving') return;
     const data = createMatchExport(snapshot);
@@ -94,13 +85,18 @@ export function RoundActions({ text, snapshot, desktop }: { text: string; snapsh
 
   return <section className="round-actions" aria-label="战报操作">
     <div className="actions">
-      <button className="btn primary" onClick={() => void copyReport()}>{copied ? '✓ 已复制' : '复制战报发群'}</button>
+      <CopyText className="btn primary" label={wechat ? preview ? '复制微信试算' : '复制微信战报' : '复制战报发群'} text={wechat ?? text} />
+      <button className="btn secondary" aria-expanded={showText} onClick={() => setShowText(!showText)}>{showText ? '收起预览' : '预览战报'}</button>
       {snapshot && <button className="btn secondary" onClick={() => void save()} disabled={status === 'saving'}>
         {status === 'saving' ? '保存中…' : status === 'saved' ? '✓ 已保存' : status === 'download' ? '✓ 已请求下载' : status === 'failed' ? '重试导出脱敏战绩' : '导出脱敏战绩'}
       </button>}
-      <button className="btn quiet" aria-expanded={showText} onClick={() => setShowText(!showText)}>纯文本</button>
     </div>
-    {showText && <textarea readOnly aria-label="战报纯文本" rows={8} value={text} onFocus={(event) => event.currentTarget.select()} />}
+    {showText && <div className="report-preview card">
+      {wechat && <div className="actions"><button className="btn small" aria-pressed={!full} onClick={() => setFull(false)}>微信短报</button>
+        <button className="btn small" aria-pressed={full} onClick={() => setFull(true)}>完整战报</button></div>}
+      <textarea readOnly aria-label="战报纯文本" rows={9} value={full ? text : wechat ?? text} onFocus={(event) => event.currentTarget.select()} />
+      {full && <div className="actions"><CopyText label="复制完整战报" text={text} /></div>}
+    </div>}
     {toast && <aside className="toast" aria-label="战绩导出状态">
       <div className="spread"><p role="status">{toast.message}</p>
         <button className="btn quiet icon" aria-label="关闭提示" onClick={() => setToast(null)}>×</button></div>

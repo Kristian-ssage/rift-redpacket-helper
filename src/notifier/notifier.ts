@@ -14,6 +14,7 @@ import {
   type KookUserMap,
 } from './cards';
 import type { ClipboardAdapter } from './clipboard';
+import { wechatReport } from './wechat';
 import { nightLedgerToPlainText, verdictToPlainText } from './text';
 
 export type KookConfig = NonNullable<AppConfig['kook']>;
@@ -68,7 +69,7 @@ export interface NotifierDeps {
   maxBackoffSeconds?: number;
 }
 export interface Notifier {
-  notifyVerdict(card: VerdictCard, presentation?: { copyToClipboard: boolean; userIdsByPlayerId?: KookUserMap }): Promise<NotifyResult>;
+  notifyVerdict(card: VerdictCard, presentation?: { copyToClipboard: boolean; wechatRound?: number; userIdsByPlayerId?: KookUserMap }): Promise<NotifyResult>;
   notifyNightLedger(ledger: NightLedger, presentation?: { copyToClipboard: boolean }): Promise<NotifyResult>;
   updateConfig?(config: NotifierConfig): void;
 }
@@ -218,7 +219,7 @@ export function createNotifier(config: NotifierConfig, deps: NotifierDeps = {}):
   ): Promise<NotifyResult> {
     const key = `${kook?.channelId ?? 'no-channel'}:${kind}:${id}`;
     const finish = async (send: SendOutcome, coalesced = false): Promise<NotifyResult> => {
-      const fallback = send.status !== 'delivered' && send.status !== 'already-delivered';
+      const fallback = send.status === 'failed' || send.status === 'unknown';
       return {
         key,
         kind,
@@ -259,7 +260,8 @@ export function createNotifier(config: NotifierConfig, deps: NotifierDeps = {}):
   return {
     notifyVerdict(card, presentation) {
       return dispatch('verdict', card.matchId, buildVerdictCardMessage(card, presentation ? presentation.userIdsByPlayerId ?? {} : userMap),
-        verdictToPlainText(card), presentation?.copyToClipboard);
+        presentation?.wechatRound === undefined ? verdictToPlainText(card) : wechatReport(card, { round: presentation.wechatRound }),
+        presentation?.copyToClipboard);
     },
     notifyNightLedger(ledger, presentation) {
       return dispatch('night-ledger', ledger.sessionId, buildNightLedgerCardMessage(ledger),
